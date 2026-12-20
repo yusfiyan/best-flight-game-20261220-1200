@@ -1,119 +1,143 @@
-// Browser check: load the game in headless Chrome, fail on any
-// console error or uncaught exception, and fast-forward the whole
-// autopilot mission inside the page to confirm the browser build
-// flies it too.
+// Browser check: open every staged scene plus the autopilot page
+// in headless Chrome, fail on any console error or uncaught
+// exception, then fast-forward the full autopilot mission inside
+// the page to prove the browser build flies it end to end.
 
 import { spawn } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const here = dirname(fileURLToPath(import.meta.url));
-const root = join(here, '..');
-const CHROME = process.env.CHROME ?? `${process.env.HOME}/.cache/ms-playwright/chromium-1255/chrome-linux64/chrome`;
-const SERVE_PORT = 8904;
-const CDP_PORT = 9336;
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const CHROME_BIN = process.env.CHROME ?? `${process.env.HOME}/.cache/ms-playwright/chromium-1255/chrome-linux64/chrome`;
+const HTTP_PORT = 8904;
+const DEBUG_PORT = 9336;
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function waitFor(fn, label, timeoutMs = 30000) {
-  const start = Date.now();
+async function pollUntil(probe, label, deadlineMs = 30000) {
+  const started = Date.now();
   for (;;) {
     try {
-      const value = await fn();
+      const value = await probe();
       if (value) return value;
-    } catch { /* keep polling */ }
-    if (Date.now() - start > timeoutMs) throw new Error(`timeout waiting for ${label}`);
-    await sleep(150);
+    } catch {
+      // Keep polling until the deadline.
+    }
+    if (Date.now() - started > deadlineMs) throw new Error(`gave up waiting for ${label}`);
+    await pause(150);
   }
 }
 
-function connectCdp(wsUrl, onEvent) {
-  return new Promise((resolve, reject) => {
-    const ws = new WebSocket(wsUrl);
-    let nextId = 1;
-    const pending = new Map();
-    ws.addEventListener('message', (event) => {
+// CDP client that also forwards protocol events to a handler, so
+// console errors and exceptions can be collected as they happen.
+class CdpSession {
+  constructor(socket, onEvent) {
+    this.socket = socket;
+    this.nextId = 1;
+    this.waiting = new Map();
+    socket.addEventListener('message', (event) => {
       const msg = JSON.parse(event.data);
-      if (msg.id && pending.has(msg.id)) {
-        const { resolve: res, reject: rej } = pending.get(msg.id);
-        pending.delete(msg.id);
-        if (msg.error) rej(new Error(JSON.stringify(msg.error)));
-        else res(msg.result);
+      if (msg.id && this.waiting.has(msg.id)) {
+        const { resolve, reject } = this.waiting.get(msg.id);
+        this.waiting.delete(msg.id);
+        if (msg.error) reject(new Error(JSON.stringify(msg.error)));
+        else resolve(msg.result);
       } else if (msg.method) {
         onEvent(msg);
       }
     });
-    ws.addEventListener('open', () => {
-      resolve({
-        send(method, params = {}) {
-          const id = nextId++;
-          return new Promise((res, rej) => {
-            pending.set(id, { resolve: res, reject: rej });
-            ws.send(JSON.stringify({ id, method, params }));
-          });
-        },
-        close() { ws.close(); },
-      });
+  }
+
+  static async connect(wsUrl, onEvent) {
+    const socket = new WebSocket(wsUrl);
+    await new Promise((resolve, reject) => {
+      socket.addEventListener('open', resolve, { once: true });
+      socket.addEventListener('error', reject, { once: true });
     });
-    ws.addEventListener('error', reject);
-  });
+    return new CdpSession(socket, onEvent);
+  }
+
+  call(method, params = {}) {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      this.waiting.set(id, { resolve, reject });
+      this.socket.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  async evaluate(expression, awaitPromise = false) {
+    const reply = await this.call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise });
+    return reply.result.value;
+  }
+
+  close() {
+    this.socket.close();
+  }
 }
+
+function collectError(errors, msg) {
+  if (msg.method === 'Runtime.exceptionThrown') {
+    errors.push(`exception: ${msg.params.exceptionDetails?.exception?.description ?? 'unknown'}`);
+  } else if (msg.method === 'Runtime.consoleAPICalled' && msg.params.type === 'error') {
+    errors.push(`console.error: ${msg.params.args.map((a) => a.value ?? a.description ?? '').join(' ')}`);
+  } else if (msg.method === 'Log.entryAdded' && msg.params.entry.level === 'error') {
+    errors.push(`log: ${msg.params.entry.text}`);
+  }
+}
+
+const MISSION_EXPR = `(async () => {
+  const m = await import('./main.js');
+  const s = m.createMission();
+  s.auto = true;
+  s.screen = null;
+  s.phase = 'roll-a';
+  const plan = m.buildPlan();
+  let n = 0;
+  while (s.phase !== 'done' && n < 60000) { m.stepMission(s, m.autopilotCtl(s, plan), m.STEP_SEC); n += 1; }
+  return {
+    phase: s.phase,
+    crashed: s.crashed,
+    total: s.breakdown ? s.breakdown.total : 0,
+    fuel: Math.round(s.plane.fuelLeft * 10) / 10,
+    grade: s.arrival ? s.arrival.grade : 0,
+    reloaded: s.reloaded,
+  };
+})()`;
 
 async function main() {
   const errors = [];
-  const server = spawn('node', ['serve.ts', '--port', String(SERVE_PORT)], { cwd: root, stdio: 'ignore' });
-  const chrome = spawn(CHROME, [
-    '--headless=new', '--disable-gpu', '--no-sandbox', '--hide-scrollbars',
-    `--remote-debugging-port=${CDP_PORT}`, '--window-size=1280,480', 'about:blank',
+  const server = spawn('node', ['serve.ts', '--port', String(HTTP_PORT)], { cwd: ROOT, stdio: 'ignore' });
+  const chrome = spawn(CHROME_BIN, [
+    '--headless=new',
+    '--disable-gpu',
+    '--no-sandbox',
+    '--hide-scrollbars',
+    `--remote-debugging-port=${DEBUG_PORT}`,
+    '--window-size=1280,480',
+    'about:blank',
   ], { stdio: 'ignore' });
   try {
-    await waitFor(async () => (await fetch(`http://127.0.0.1:${SERVE_PORT}/index.html`)).ok, 'game server');
-    const target = await waitFor(async () => {
-      const r = await fetch(`http://127.0.0.1:${CDP_PORT}/json/new?about:blank`, { method: 'PUT' });
-      return r.ok ? r.json() : null;
+    await pollUntil(async () => (await fetch(`http://127.0.0.1:${HTTP_PORT}/index.html`)).ok, 'game server');
+    const target = await pollUntil(async () => {
+      const res = await fetch(`http://127.0.0.1:${DEBUG_PORT}/json/new?about:blank`, { method: 'PUT' });
+      return res.ok ? res.json() : null;
     }, 'chrome target');
-    const cdp = await connectCdp(target.webSocketDebuggerUrl, (msg) => {
-      if (msg.method === 'Runtime.exceptionThrown') {
-        errors.push(`exception: ${msg.params.exceptionDetails?.exception?.description ?? 'unknown'}`);
-      }
-      if (msg.method === 'Runtime.consoleAPICalled' && msg.params.type === 'error') {
-        errors.push(`console.error: ${msg.params.args.map((a) => a.value ?? a.description ?? '').join(' ')}`);
-      }
-      if (msg.method === 'Log.entryAdded' && msg.params.entry.level === 'error') {
-        errors.push(`log: ${msg.params.entry.text}`);
-      }
-    });
-    await cdp.send('Page.enable');
-    await cdp.send('Runtime.enable');
-    await cdp.send('Log.enable');
-    for (const query of ['?shot=board&seed=1', '?shot=flight&seed=1', '?shot=stall&seed=1', '?shot=landing&seed=1', '?autopilot=1']) {
-      await cdp.send('Page.navigate', { url: `http://127.0.0.1:${SERVE_PORT}/index.html${query}` });
-      await waitFor(async () => {
-        const r = await cdp.send('Runtime.evaluate', { expression: 'window.__islandPostReady === true', returnByValue: true });
-        return r.result.value === true;
-      }, `ready ${query}`);
-      await sleep(500);
+    const session = await CdpSession.connect(target.webSocketDebuggerUrl, (msg) => collectError(errors, msg));
+    await session.call('Page.enable');
+    await session.call('Runtime.enable');
+    await session.call('Log.enable');
+    const pages = ['?shot=board&seed=1', '?shot=flight&seed=1', '?shot=stall&seed=1', '?shot=landing&seed=1', '?autopilot=1'];
+    for (const query of pages) {
+      await session.call('Page.navigate', { url: `http://127.0.0.1:${HTTP_PORT}/index.html${query}` });
+      await pollUntil(async () => (await session.evaluate('window.__islandPostReady === true')) === true, `ready ${query}`);
+      await pause(500);
     }
-    const mission = await cdp.send('Runtime.evaluate', {
-      expression: `(async () => {
-        const m = await import('./main.js');
-        const s = m.createMission();
-        s.autopilot = true;
-        s.screen = null;
-        s.phase = 'takeoff';
-        const plan = m.buildAutopilotPlan();
-        let n = 0;
-        while (s.phase !== 'results' && n < 60000) { m.stepMission(s, m.autopilotStep(s, plan), 1 / 60); n += 1; }
-        return { phase: s.phase, crashed: s.crashed, total: s.scoreBreakdown ? s.scoreBreakdown.total : 0, fuel: Math.round(s.flight.fuel * 10) / 10, grade: s.landing ? s.landing.grade : 0, reloaded: s.reloaded };
-      })()`,
-      awaitPromise: true,
-      returnByValue: true,
-    });
-    console.log('in-browser mission:', JSON.stringify(mission.result.value));
+    const mission = await session.evaluate(MISSION_EXPR, true);
+    console.log('in-browser mission:', JSON.stringify(mission));
     console.log(`console errors: ${errors.length}`);
-    for (const e of errors) console.log(`  ${e}`);
-    cdp.close();
-    const ok = errors.length === 0 && mission.result.value && mission.result.value.phase === 'results' && !mission.result.value.crashed;
+    for (const line of errors) console.log(`  ${line}`);
+    session.close();
+    const ok = errors.length === 0 && mission && mission.phase === 'done' && !mission.crashed;
     console.log(ok ? 'BROWSER TEST PASS' : 'BROWSER TEST FAIL');
     process.exit(ok ? 0 : 1);
   } finally {

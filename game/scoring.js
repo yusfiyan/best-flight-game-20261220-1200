@@ -1,63 +1,98 @@
-// ISLAND POST scoring: ring centre bonus, mail-drop accuracy, a
-// three-number landing grade (sink, alignment, touchdown zone) and a
-// buffet penalty for flying slow with sacks aboard.
-// Maximum mission score 3450 = rings 1800 + drops 750 + landing 500
-// + fuel bonus 200 + time bonus 200.
+// ISLAND POST — points ledger.
+// A perfect run is worth 3450: gates 1800 (twelve gates at up to
+// 150), drops 750 (three sacks at up to 250), arrival 500 (grade
+// times five), plus 200 for fuel remaining and 200 for a swift run.
+// Skipping a gate costs 150; lingering in the buffet band bleeds
+// two points per shaking second, capped at 150.
 
-export const MAX_SCORE = 3450;
+export const MAX_TOTAL = 3450;
 
-export function ringScore(distanceFromCenterM, diameterM = 80) {
-  const radiusM = diameterM / 2;
-  if (distanceFromCenterM > radiusM) return 0;
-  return Math.round(100 + 50 * (1 - distanceFromCenterM / radiusM));
+export const LEDGER_CAPS = {
+  gates: 1800,
+  drops: 750,
+  arrival: 500,
+  fuel: 200,
+  time: 200,
+};
+
+function clampPoints(v, cap) {
+  if (v < 0) return 0;
+  if (v > cap) return cap;
+  return Math.round(v);
 }
 
-export function dropScore(distanceM) {
-  const base = Math.max(0, 200 - 2 * distanceM);
-  const bullseye = distanceM <= 25 ? 50 : 0;
-  return Math.round(base + bullseye);
+// Gate points: a clean pass through the opening pays 100, and the
+// closer to the middle the crossing, the nearer the 50-point centre
+// bonus. Missing the opening pays nothing.
+export function gatePoints(offsetM, openingM) {
+  const half = openingM / 2;
+  if (offsetM > half) return 0;
+  const centred = 1 - offsetM / half;
+  return clampPoints(100 + 50 * centred, 150);
 }
 
-export function landingGrade(sinkFpm, alignDeg, zoneM) {
-  // zoneM is the distance in metres from the ideal touchdown point
-  // (the strip centre, 150 m past the threshold). Worked examples:
-  // sink 132, align 2, zone 38 -> 87; sink 180, align 2, zone 40 -> 83;
-  // sink 320, align 6, zone 120 -> 41.
-  const grade = 100 - Math.max(0, (sinkFpm - 150) / 10) - 4 * Math.abs(alignDeg) - 0.15 * Math.abs(zoneM);
-  return Math.max(0, Math.min(100, Math.round(grade)));
+// Drop points: 200 minus two per metre of miss distance, with a
+// 50-point bullseye bonus for landing within 25 m of the marker.
+export function dropPoints(missM) {
+  const accuracy = 200 - 2 * missM;
+  const bonus = missM <= 25 ? 50 : 0;
+  return clampPoints(accuracy + bonus, 250);
 }
 
-export function buffetPenalty(buffetSeconds) {
-  // Two points per second spent in the buffet band (below stall + 8 kt
-  // with the airframe shaking), capped so one bad minute cannot erase
-  // a whole ring.
-  return Math.min(150, Math.round(buffetSeconds * 2));
+// Arrival grade from three measured numbers. Sink beyond 150 fpm
+// costs a point per 10 fpm; each degree of misalignment costs 4;
+// each metre away from the ideal touchdown point costs 0.15.
+// Example: sink 132, align 2, zone 38 -> 87.
+export function arrivalGrade(sinkFpm, alignDeg, zoneM) {
+  const sinkCost = sinkFpm > 150 ? (sinkFpm - 150) / 10 : 0;
+  const alignCost = 4 * Math.abs(alignDeg);
+  const zoneCost = 0.15 * Math.abs(zoneM);
+  const grade = 100 - sinkCost - alignCost - zoneCost;
+  if (grade < 0) return 0;
+  if (grade > 100) return 100;
+  return Math.round(grade);
 }
 
-export function fuelBonus(fuelLeft) {
-  return Math.round(200 * Math.max(0, Math.min(1, fuelLeft / 180)));
+// Points docked for time spent shaking in the buffet band.
+export function shakePenalty(shakingSeconds) {
+  const raw = Math.round(shakingSeconds * 2);
+  return raw > 150 ? 150 : raw;
 }
 
-export function timeBonus(secondsFlown) {
-  return Math.round(Math.max(0, Math.min(200, 200 * (1 - secondsFlown / 480))));
+export function fuelPoints(fuelLeft, capacity = 180) {
+  const share = fuelLeft / capacity;
+  return clampPoints(LEDGER_CAPS.fuel * share, LEDGER_CAPS.fuel);
 }
 
-export function missionScore(state) {
-  const rings = state.ringScores.reduce((sum, v) => sum + v, 0);
-  const drops = state.dropScores.reduce((sum, v) => sum + v, 0);
-  const landing = state.landing ? state.landing.grade * 5 : 0;
-  const fuel = fuelBonus(state.flight.fuel);
-  const time = timeBonus(state.flight.t);
-  const skipPenalty = (state.ringsSkipped ?? 0) * 150;
-  const buffet = buffetPenalty(state.buffetSeconds ?? 0);
+// Time points taper linearly from 200 at the start to nothing at
+// eight minutes (480 s).
+export function timePoints(elapsedSec) {
+  const share = 1 - elapsedSec / 480;
+  return clampPoints(LEDGER_CAPS.time * share, LEDGER_CAPS.time);
+}
+
+// Assemble the full ledger from mission state. State carries the
+// per-gate and per-drop point arrays, the arrival record, the skip
+// count, accumulated shaking seconds, and the plane (fuel + clock).
+export function tallyMission(state) {
+  let gateTotal = 0;
+  for (const v of state.gatePts) gateTotal += v;
+  let dropTotal = 0;
+  for (const v of state.dropPts) dropTotal += v;
+  const arrivalTotal = state.arrival ? state.arrival.grade * 5 : 0;
+  const fuelTotal = fuelPoints(state.plane.fuelLeft);
+  const timeTotal = timePoints(state.plane.clock);
+  const skipCost = state.gatesSkipped * 150;
+  const shakeCost = shakePenalty(state.shakeSecs);
+  const earned = gateTotal + dropTotal + arrivalTotal + fuelTotal + timeTotal;
   return {
-    rings,
-    drops,
-    landing,
-    fuel,
-    time,
-    skipPenalty,
-    buffetPenalty: buffet,
-    total: rings + drops + landing + fuel + time - skipPenalty - buffet,
+    gates: gateTotal,
+    drops: dropTotal,
+    arrival: arrivalTotal,
+    fuel: fuelTotal,
+    time: timeTotal,
+    skipPenalty: skipCost,
+    shakePenalty: shakeCost,
+    total: earned - skipCost - shakeCost,
   };
 }

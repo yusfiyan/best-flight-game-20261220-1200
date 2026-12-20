@@ -1,198 +1,264 @@
-// ISLAND POST flight model: stall speed set by the sacks aboard
-// (52 / 58 / 64 kt), a buffet band below stall + 8 kt, three wind
-// layers with gusts, and throttle-driven fuel burn. Pure functions of
-// state — no DOM — so the node autopilot check can import this file.
+// ISLAND POST — aeroplane physics.
+// The load decides the stall: an empty mail plane stalls at 52 kt,
+// one sack aboard raises it to 58 kt, two sacks to 64 kt. Within
+// 8 kt above the stall the airframe shakes (buffet) and sinks;
+// below it the nose drops. Wind comes in three altitude layers —
+// 8 kt near the surface, 14 kt in the middle band, 22 kt up high,
+// all from 300 degrees with a slow gust riding on top. The tank
+// holds 180 and burns 0.11 + 0.28 * lever^1.6 per second, so speed
+// is bought with endurance. Pure functions only: the node checks
+// import this module directly.
 
-export const KT_TO_MS = 0.514444;
-export const FUEL_CAPACITY = 180;
-export const BUFFET_MARGIN_KT = 8;
+export const KT_IN_MS = 0.514444;
+export const TANK_SIZE = 180;
+export const SHAKE_BAND_KT = 8;
+export const WIND_FROM_DEG = 300;
 
-export function stallSpeedKt(cargoSacks) {
-  // Each sack aboard raises the stall speed by 6 kt: 52 kt empty,
-  // 58 kt with one sack, 64 kt with two. Dropping a sack is therefore
-  // a visible decision: the stall speed falls the moment it leaves.
-  return 52 + 6 * cargoSacks;
+const GRAVITY = 9.81;
+const MS_IN_FPM = 196.85;
+
+// Stall speed for a given number of sacks in the hold.
+export function stallKtFor(sacks) {
+  return 52 + 6 * sacks;
 }
 
-export function buffetState(speedKt, cargoSacks) {
-  // marginKt > 8: clean air. 0..8: buffet — the airframe shakes and
-  // sink grows. Below 0: stalled.
-  const stallKt = stallSpeedKt(cargoSacks);
-  const marginKt = speedKt - stallKt;
-  const buffet = marginKt < BUFFET_MARGIN_KT ? Math.min(1, (BUFFET_MARGIN_KT - marginKt) / BUFFET_MARGIN_KT) : 0;
-  return { stallKt, marginKt, buffet, stalled: marginKt < 0 };
+// How hard the airframe is shaking at this speed and load: 0 in
+// clean air, rising to 1 at the stall itself.
+export function shakeAmount(iasKt, sacks) {
+  const margin = iasKt - stallKtFor(sacks);
+  if (margin >= SHAKE_BAND_KT) return 0;
+  const depth = (SHAKE_BAND_KT - margin) / SHAKE_BAND_KT;
+  return depth > 1 ? 1 : depth;
 }
 
-export function windAtAltitudeFt(ft) {
-  if (ft < 500) return { kt: 8, fromDeg: 270 };
-  if (ft <= 1000) return { kt: 14, fromDeg: 300 };
-  return { kt: 22, fromDeg: 330 };
+export function isStalled(iasKt, sacks) {
+  return iasKt < stallKtFor(sacks);
 }
 
-export function gustKt(t) {
-  return 3.2 * Math.sin(t * 0.9) + 1.5 * Math.sin(t * 2.27 + 0.8);
+// Layer table: [ceilingFt, windKt]. The top layer is open-ended.
+const WIND_LAYERS = [
+  [500, 8],
+  [1000, 14],
+  [Infinity, 22],
+];
+
+export function layerWindKt(altFt) {
+  for (const layer of WIND_LAYERS) {
+    if (altFt < layer[0]) return layer[1];
+  }
+  return 22;
 }
 
-export function fuelBurnPerSec(throttle) {
-  // Cruise at 0.65 throttle burns 0.25/s (about 12 minutes on 180);
-  // full throttle burns 0.39/s. The reload detour at strip B makes
-  // the route long enough that flat-out flying still runs dry.
-  return 0.11 + 0.28 * Math.pow(throttle, 1.6);
+// Deterministic gust: two slow sine waves beating together, worth
+// about plus or minus five knots.
+export function gustKtAt(clock) {
+  return 2.9 * Math.sin(clock * 0.83 + 0.4) + 1.8 * Math.cos(clock * 2.11);
 }
 
-export function windVectorKt(ft, t) {
-  const layer = windAtAltitudeFt(ft);
-  const speed = Math.max(0, layer.kt + gustKt(t));
-  const towardRad = ((layer.fromDeg + 180) * Math.PI) / 180;
-  return { vxKt: Math.sin(towardRad) * speed, vyKt: Math.cos(towardRad) * speed, kt: speed, fromDeg: layer.fromDeg };
+// Fuel burn per second at a throttle-lever setting (0..1).
+export function burnPerSecond(lever) {
+  return 0.11 + 0.28 * Math.pow(lever, 1.6);
 }
 
-export function newFlightState(start) {
+// Wind push in knots along east/north axes, gust included. Wind
+// reported FROM 300 degrees blows TOWARD 120 degrees.
+export function windPushKt(altFt, clock) {
+  const totalKt = Math.max(0, layerWindKt(altFt) + gustKtAt(clock));
+  const towardRad = ((WIND_FROM_DEG + 180) * Math.PI) / 180;
   return {
-    t: 0,
-    x: start.x,
-    y: start.y,
-    altFt: start.altFt,
-    headingDeg: start.headingDeg,
-    speedKt: start.speedKt ?? 0,
+    eastKt: Math.sin(towardRad) * totalKt,
+    northKt: Math.cos(towardRad) * totalKt,
+    kt: totalKt,
+    fromDeg: WIND_FROM_DEG,
+  };
+}
+
+function clampTo(v, lo, hi) {
+  if (v < lo) return lo;
+  if (v > hi) return hi;
+  return v;
+}
+
+// Move a value toward a target by at most maxStep.
+function approach(v, target, maxStep) {
+  const gap = target - v;
+  if (gap > maxStep) return v + maxStep;
+  if (gap < -maxStep) return v - maxStep;
+  return target;
+}
+
+// Wrap an angle difference into -180..180.
+export function angleGapDeg(fromDeg, toDeg) {
+  let gap = (toDeg - fromDeg) % 360;
+  if (gap > 180) gap -= 360;
+  if (gap < -180) gap += 360;
+  return gap;
+}
+
+// Fresh aeroplane state. cfg: {east, north, altFt, hdgDeg, iasKt,
+// lever, sacks, grounded}.
+export function spawnPlane(cfg) {
+  return {
+    clock: 0,
+    east: cfg.east,
+    north: cfg.north,
+    altFt: cfg.altFt,
+    hdgDeg: cfg.hdgDeg,
+    iasKt: cfg.iasKt ?? 0,
     pitchDeg: 0,
     bankDeg: 0,
-    throttle: start.throttle ?? 0,
-    fuel: FUEL_CAPACITY,
-    cargoSacks: start.cargoSacks ?? 2,
-    verticalFpm: 0,
+    lever: cfg.lever ?? 0,
+    fuelLeft: TANK_SIZE,
+    sacks: cfg.sacks ?? 2,
+    vsFpm: 0,
+    shake: 0,
     stalled: false,
-    buffet: 0,
-    onGround: start.onGround ?? false,
-    windKt: 0,
-    windFromDeg: 270,
+    grounded: cfg.grounded ?? false,
+    windKtNow: 0,
+    windFromNow: WIND_FROM_DEG,
   };
 }
 
-function clamp(v, lo, hi) {
-  return v < lo ? lo : v > hi ? hi : v;
-}
+// Advance the aeroplane one step. ctl: {pitch, roll, lever} with
+// pitch/roll in -1..1 and lever the absolute throttle setting the
+// mission layer has already resolved.
+export function advancePlane(prev, ctl, dt) {
+  const p = { ...prev };
+  p.clock += dt;
 
-function moveToward(v, target, maxStep) {
-  if (v < target) return Math.min(target, v + maxStep);
-  return Math.max(target, v - maxStep);
-}
+  // Fuel first: an empty tank means no thrust, whatever the lever.
+  if (p.fuelLeft > 0) {
+    p.fuelLeft = Math.max(0, p.fuelLeft - burnPerSecond(p.lever) * dt);
+  }
+  const thrust = p.fuelLeft > 0 ? p.lever : 0;
 
-export function stepFlight(state, input, dt) {
-  const s = { ...state };
-  s.t += dt;
-  const burn = s.fuel > 0 ? fuelBurnPerSec(s.throttle) : 0;
-  s.fuel = Math.max(0, s.fuel - burn * dt);
-  const power = s.fuel > 0 ? s.throttle : 0;
+  // Attitude follows the stick at limited rates; bank caps at 45.
+  const pitchGoal = clampTo(ctl.pitch, -1, 1) * 22;
+  const bankGoal = clampTo(ctl.roll, -1, 1) * 45;
+  p.pitchDeg = approach(p.pitchDeg, pitchGoal, 30 * dt);
+  p.bankDeg = approach(p.bankDeg, bankGoal, 62 * dt);
 
-  // Pitch and roll answer at fixed rates; bank is capped at 45 degrees.
-  const wantPitch = clamp(input.pitch, -1, 1) * 22;
-  const wantBank = clamp(input.roll, -1, 1) * 45;
-  s.pitchDeg = moveToward(s.pitchDeg, wantPitch, 28 * dt);
-  s.bankDeg = moveToward(s.bankDeg, wantBank, 60 * dt);
-
-  // Buffet shake: in the band below stall + 8 kt the nose and wings
-  // judder, more the deeper the margin is eaten.
-  const buf = buffetState(s.speedKt, s.cargoSacks);
-  s.buffet = s.onGround ? 0 : buf.buffet;
-  s.stalled = !s.onGround && buf.stalled;
-  if (!s.onGround && buf.buffet > 0) {
-    s.pitchDeg += Math.sin(s.t * 9.1) * 5 * buf.buffet * dt * 4;
-    s.bankDeg += Math.sin(s.t * 6.7 + 1.3) * 7 * buf.buffet * dt * 4;
+  // Buffet judder rides on top of the commanded attitude.
+  p.shake = p.grounded ? 0 : shakeAmount(p.iasKt, p.sacks);
+  p.stalled = !p.grounded && isStalled(p.iasKt, p.sacks);
+  if (p.shake > 0) {
+    p.pitchDeg += Math.sin(p.clock * 8.3) * 16 * p.shake * dt;
+    p.bankDeg += Math.cos(p.clock * 6.1 + 0.7) * 22 * p.shake * dt;
+  }
+  if (p.stalled) {
+    p.pitchDeg = approach(p.pitchDeg, -13, 42 * dt);
   }
 
-  // Speed chases a throttle equilibrium (about 95 kt near 0.65, 145 kt
-  // flat out); climbing bleeds speed, diving gains it, buffet drags.
-  const equilibriumKt = 20 + 125 * Math.pow(power, 1.1);
-  let accelKtPerSec = (equilibriumKt - s.speedKt) * 0.22 - s.pitchDeg * 0.55;
-  accelKtPerSec -= buf.buffet * 6;
-  if (s.onGround) accelKtPerSec = power > 0.05 ? (equilibriumKt - s.speedKt) * 0.35 : -s.speedKt * 0.8;
-  s.speedKt = clamp(s.speedKt + accelKtPerSec * dt, 0, 175);
+  // Airspeed relaxes toward the speed the lever can sustain; pitch
+  // trades speed for height, buffet drag bleeds it away.
+  const sustainKt = 16 + 132 * Math.pow(thrust, 1.18);
+  let accel;
+  if (p.grounded) {
+    accel = thrust > 0.05 ? (sustainKt - p.iasKt) * 0.34 : -p.iasKt * 0.85;
+  } else {
+    accel = (sustainKt - p.iasKt) * 0.21 - p.pitchDeg * 0.52 - p.shake * 5.5;
+  }
+  p.iasKt = clampTo(p.iasKt + accel * dt, 0, 178);
 
-  if (s.stalled) {
-    s.pitchDeg = moveToward(s.pitchDeg, -14, 40 * dt);
+  // Turn rate from bank and true speed: omega = g * tan(bank) / v.
+  if (!p.grounded && p.iasKt > 22) {
+    const speedMs = Math.max(21, p.iasKt * KT_IN_MS);
+    const omegaDeg = ((GRAVITY * Math.tan((p.bankDeg * Math.PI) / 180)) / speedMs) * (180 / Math.PI);
+    p.hdgDeg = (p.hdgDeg + omegaDeg * dt + 360) % 360;
   }
 
-  // Coordinated turn: rate from bank and speed.
-  if (!s.onGround && s.speedKt > 20) {
-    const turnDegPerSec = (1091 * Math.tan((s.bankDeg * Math.PI) / 180)) / Math.max(40, s.speedKt);
-    s.headingDeg = (s.headingDeg + turnDegPerSec * dt + 360) % 360;
+  // Vertical speed: the climb component of the flight path, minus
+  // buffet sink, minus the deeper stall sink.
+  let vs = 0;
+  if (!p.grounded) {
+    vs = Math.sin((p.pitchDeg * Math.PI) / 180) * p.iasKt * KT_IN_MS * MS_IN_FPM;
+    vs -= p.shake * 310;
+    if (p.stalled) vs -= 620;
   }
+  p.vsFpm = vs;
+  p.altFt += (vs / 60) * dt;
 
-  // Vertical speed from pitch and airspeed, minus the buffet sink and
-  // the deeper stall sink.
-  let fpm = Math.sin((s.pitchDeg * Math.PI) / 180) * s.speedKt * 101.27;
-  fpm -= buf.buffet * 320;
-  if (s.stalled) fpm -= 650;
-  if (s.onGround) fpm = 0;
-  s.verticalFpm = fpm;
-  s.altFt += (fpm / 60) * dt;
-
-  // Ground track: air velocity along heading plus the wind layer's push.
-  const wind = windVectorKt(s.altFt, s.t);
-  s.windKt = wind.kt;
-  s.windFromDeg = wind.fromDeg;
-  const headRad = (s.headingDeg * Math.PI) / 180;
-  const vxKt = Math.sin(headRad) * s.speedKt + (s.onGround ? 0 : wind.vxKt);
-  const vyKt = Math.cos(headRad) * s.speedKt + (s.onGround ? 0 : wind.vyKt);
-  s.x += vxKt * KT_TO_MS * dt;
-  s.y += vyKt * KT_TO_MS * dt;
-  return s;
+  // Ground track: air velocity along the nose plus the wind push.
+  const wind = windPushKt(p.altFt, p.clock);
+  p.windKtNow = wind.kt;
+  p.windFromNow = wind.fromDeg;
+  const hdgRad = (p.hdgDeg * Math.PI) / 180;
+  const driftE = p.grounded ? 0 : wind.eastKt;
+  const driftN = p.grounded ? 0 : wind.northKt;
+  p.east += (Math.sin(hdgRad) * p.iasKt + driftE) * KT_IN_MS * dt;
+  p.north += (Math.cos(hdgRad) * p.iasKt + driftN) * KT_IN_MS * dt;
+  return p;
 }
 
-export function sackImpactPoint(state) {
-  // A dropped sack keeps the aircraft's ground velocity, drifts with
-  // the wind layer, and falls under gravity from the release altitude.
-  const heightM = Math.max(0, state.altFt * 0.3048);
-  const fallSec = Math.sqrt((2 * heightM) / 9.81);
-  const wind = windVectorKt(state.altFt, state.t);
-  const headRad = (state.headingDeg * Math.PI) / 180;
-  const vx = (Math.sin(headRad) * state.speedKt + wind.vxKt) * KT_TO_MS;
-  const vy = (Math.cos(headRad) * state.speedKt + wind.vyKt) * KT_TO_MS;
-  return { x: state.x + vx * fallSec, y: state.y + vy * fallSec, fallSec };
-}
-
-export function headingErrorDeg(fromDeg, toDeg) {
-  let err = (toDeg - fromDeg) % 360;
-  if (err > 180) err -= 360;
-  if (err < -180) err += 360;
-  return err;
-}
-
-export function autopilotHeadingInput(state, trackHeadingDeg, altFt, speedKt) {
-  // Crab into the wind layer so the ground track, not just the nose,
-  // follows the desired heading: without this a 13 kt crosswind leaves
-  // a steady cross-track error larger than a small ring.
-  const wind = windVectorKt(state.altFt, state.t);
-  const trackRad = (trackHeadingDeg * Math.PI) / 180;
-  const windPerpKt = wind.vxKt * Math.cos(trackRad) - wind.vyKt * Math.sin(trackRad);
-  const crabDeg = (Math.asin(clamp(windPerpKt / Math.max(45, state.speedKt), -0.6, 0.6)) * 180) / Math.PI;
-  const desiredHeading = trackHeadingDeg - crabDeg;
-  const err = headingErrorDeg(state.headingDeg, desiredHeading);
-  const roll = clamp(err / 10, -1, 1);
-  const altErrFt = altFt - state.altFt;
-  const pitch = clamp(altErrFt / 300, -0.65, 1);
-  const cruiseKt = altErrFt > 200 ? (speedKt ?? 95) - 10 : (speedKt ?? 95);
-  const speedErr = cruiseKt - state.speedKt;
-  const throttle = clamp(0.66 + speedErr * 0.035 + Math.max(0, altErrFt) * 0.0002, 0.15, 0.92);
-  return { pitch, roll, throttle, headingErrDeg: err };
-}
-
-export function autopilotInput(state, target) {
-  // Deterministic waypoint follower shared by the in-game autopilot
-  // mode and the node validation check. target: {x, y, altFt, speedKt}.
-  const dx = target.x - state.x;
-  const dy = target.y - state.y;
-  const distM = Math.hypot(dx, dy);
-  const trackHeading = ((Math.atan2(dx, dy) * 180) / Math.PI + 360) % 360;
-  return { ...autopilotHeadingInput(state, trackHeading, target.altFt, target.speedKt), distM };
-}
-
-export function groundVelocityMs(state) {
-  const wind = windVectorKt(state.altFt, state.t);
-  const rad = (state.headingDeg * Math.PI) / 180;
+// Where a sack released right now would land: it keeps the ground
+// velocity, drifts with the layer wind, and falls under gravity.
+export function predictImpact(p) {
+  const heightM = Math.max(0, p.altFt * 0.3048);
+  const fallSec = Math.sqrt((2 * heightM) / GRAVITY);
+  const gv = groundVelocityMs(p);
   return {
-    vx: (Math.sin(rad) * state.speedKt + wind.vxKt) * KT_TO_MS,
-    vy: (Math.cos(rad) * state.speedKt + wind.vyKt) * KT_TO_MS,
+    east: p.east + gv.eastMs * fallSec,
+    north: p.north + gv.northMs * fallSec,
+    fallSec,
   };
+}
+
+export function groundVelocityMs(p) {
+  const wind = windPushKt(p.altFt, p.clock);
+  const hdgRad = (p.hdgDeg * Math.PI) / 180;
+  return {
+    eastMs: (Math.sin(hdgRad) * p.iasKt + wind.eastKt) * KT_IN_MS,
+    northMs: (Math.cos(hdgRad) * p.iasKt + wind.northKt) * KT_IN_MS,
+  };
+}
+
+// --- Autopilot guidance -------------------------------------------------
+// The autopilot steers the GROUND TRACK, not the nose: it crabs
+// into the layer wind so crosswind does not push the track off the
+// route line. Altitude is flown with pitch, speed with the lever.
+
+export function steerTrack(p, trackDeg, wantAltFt, wantKt) {
+  const wind = windPushKt(p.altFt, p.clock);
+  const trackRad = (trackDeg * Math.PI) / 180;
+  // Wind component across the desired track, crabbed out.
+  const acrossKt = wind.eastKt * Math.cos(trackRad) - wind.northKt * Math.sin(trackRad);
+  const crab = (Math.asin(clampTo(acrossKt / Math.max(45, p.iasKt), -0.55, 0.55)) * 180) / Math.PI;
+  const noseGoal = trackDeg - crab;
+  const hdgGap = angleGapDeg(p.hdgDeg, noseGoal);
+  const roll = clampTo(hdgGap / 9, -1, 1);
+  const altGap = wantAltFt - p.altFt;
+  const pitch = clampTo(altGap / 280, -0.6, 1);
+  const targetKt = altGap > 220 ? wantKt - 9 : wantKt;
+  const lever = clampTo(0.65 + (targetKt - p.iasKt) * 0.034 + Math.max(0, altGap) * 0.0002, 0.16, 0.92);
+  return { pitch, roll, lever, hdgGapDeg: hdgGap };
+}
+
+// Steer toward a point. Returns the control plus range to the point.
+export function steerToPoint(p, point) {
+  const de = point.east - p.east;
+  const dn = point.north - p.north;
+  const rangeM = Math.hypot(de, dn);
+  const trackDeg = ((Math.atan2(de, dn) * 180) / Math.PI + 360) % 360;
+  const ctl = steerTrack(p, trackDeg, point.altFt, point.speedKt ?? 94);
+  return { ...ctl, rangeM, trackDeg };
+}
+
+// Line following by lookahead: project the plane onto the route
+// line, aim at a carrot point ahead of the projection, and steer
+// the track at the carrot. Lookahead grows with speed so the
+// capture stays smooth at cruise and tightens when slow.
+export function followLine(p, lineStart, dirE, dirN, wantAltFt, wantKt) {
+  const relE = p.east - lineStart.east;
+  const relN = p.north - lineStart.north;
+  const alongM = relE * dirE + relN * dirN;
+  const sideM = relE * dirN - relN * dirE;
+  const lookaheadM = 150 + p.iasKt * 1.5;
+  const carrot = {
+    east: lineStart.east + dirE * (alongM + lookaheadM),
+    north: lineStart.north + dirN * (alongM + lookaheadM),
+    altFt: wantAltFt,
+    speedKt: wantKt,
+  };
+  const ctl = steerToPoint(p, carrot);
+  return { ...ctl, alongM, sideM };
 }

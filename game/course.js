@@ -1,98 +1,157 @@
-// ISLAND POST course data: 12 numbered rings shrinking 80 m to 40 m,
-// 3 island strips (A start, B cargo reload, C final landing), 3 mail
-// drop targets and a deterministic island heightmap.
-// World units: metres east (x) and north (y); altitudes in feet.
+// ISLAND POST — route geography.
+// Coordinates: metres east / metres north of strip A. Heights in feet.
+// The mail route threads twelve gates whose openings shrink from
+// 80 m down to 40 m, visits three drop clearings, and touches three
+// island fields: A for departure, B for a mid-route sack reload,
+// C for the graded arrival.
 
-export const RINGS = [
-  { n: 1, x: 650, y: 120, altFt: 420, diameterM: 80 },
-  { n: 2, x: 1350, y: 520, altFt: 620, diameterM: 76 },
-  { n: 3, x: 2050, y: 300, altFt: 760, diameterM: 72 },
-  { n: 4, x: 2750, y: 720, altFt: 860, diameterM: 68 },
-  { n: 5, x: 3450, y: 420, altFt: 560, diameterM: 64 },
-  { n: 6, x: 4150, y: 820, altFt: 760, diameterM: 60 },
-  { n: 7, x: 4850, y: 520, altFt: 960, diameterM: 56 },
-  { n: 8, x: 5650, y: 900, altFt: 520, diameterM: 52 },
-  { n: 9, x: 6350, y: 620, altFt: 820, diameterM: 48 },
-  { n: 10, x: 7050, y: 880, altFt: 620, diameterM: 45 },
-  { n: 11, x: 7750, y: 580, altFt: 920, diameterM: 42 },
-  { n: 12, x: 8550, y: 820, altFt: 420, diameterM: 40 },
+// Gate table: [east, north, altitudeFt, openingMetres].
+const GATE_ROWS = [
+  [650, 120, 420, 80],
+  [1350, 520, 620, 76],
+  [2050, 300, 760, 72],
+  [2750, 720, 860, 68],
+  [3450, 420, 560, 64],
+  [4150, 820, 760, 60],
+  [4850, 520, 960, 56],
+  [5650, 900, 520, 52],
+  [6350, 620, 820, 48],
+  [7050, 880, 620, 45],
+  [7750, 580, 920, 42],
+  [8550, 820, 420, 40],
 ];
 
-export const STRIPS = [
-  { name: 'A', x: 0, y: 0, headingDeg: 90, lengthM: 600, elevFt: 60 },
-  { name: 'B', x: 5400, y: 1500, headingDeg: 140, lengthM: 600, elevFt: 90 },
-  { name: 'C', x: 8600, y: 80, headingDeg: 270, lengthM: 600, elevFt: 70 },
+export const GATES = GATE_ROWS.map((row, i) => ({
+  id: i + 1,
+  east: row[0],
+  north: row[1],
+  altFt: row[2],
+  openingM: row[3],
+}));
+
+// Fields: [id, east, north, runwayHeadingDeg, elevationFt]. Every
+// runway is 600 m of grass; the graded touchdown point sits at the
+// field centre, 150 m beyond the threshold.
+export const RUNWAY_LENGTH_M = 600;
+
+export const FIELDS = [
+  ['A', 0, 0, 90, 60],
+  ['B', 5400, 1500, 140, 90],
+  ['C', 8600, 80, 270, 70],
+].map((row) => ({
+  id: row[0],
+  east: row[1],
+  north: row[2],
+  hdgDeg: row[3],
+  elevFt: row[4],
+  lengthM: RUNWAY_LENGTH_M,
+}));
+
+// The hold takes two sacks, so drop three is only possible after the
+// reload stop at field B.
+export const SACK_CAPACITY = 2;
+export const RELOAD_FIELD_ID = 'B';
+
+// Drop clearings: [id, east, north, gateAfterWhichItOpens].
+export const DROP_ZONES = [
+  [1, 5200, 700, 7],
+  [2, 6750, 760, 9],
+  [3, 8150, 700, 11],
+].map((row) => ({ id: row[0], east: row[1], north: row[2], afterGate: row[3] }));
+
+// Terrain domes: [east, north, radiusM, summitFt]. Islands first,
+// then the inland hills that dress the horizon.
+const DOMES = [
+  [0, 0, 1050, 125],
+  [5200, 700, 520, 145],
+  [5400, 1500, 1150, 210],
+  [6750, 760, 520, 140],
+  [8150, 700, 520, 150],
+  [8600, 80, 1000, 150],
+  [1700, 1500, 500, 310],
+  [4300, 2100, 550, 400],
+  [6700, 2200, 480, 350],
+  [9200, 2000, 600, 440],
+  [3900, -800, 520, 270],
+  [9600, -1700, 500, 290],
 ];
 
-// The aircraft carries at most 2 sacks, so the third drop needs the
-// reload landing at strip B between drops 1 and 2.
-export const MAX_SACKS = 2;
-export const RELOAD_STRIP = 'B';
-
-export const DROP_TARGETS = [
-  { n: 1, x: 5200, y: 700, afterRing: 7 },
-  { n: 2, x: 6750, y: 760, afterRing: 9 },
-  { n: 3, x: 8150, y: 700, afterRing: 11 },
-];
-
-const ISLANDS = [
-  { x: 0, y: 0, radiusM: 1050, heightFt: 125 },
-  { x: 5200, y: 700, radiusM: 520, heightFt: 145 },
-  { x: 5400, y: 1500, radiusM: 1150, heightFt: 210 },
-  { x: 6750, y: 760, radiusM: 520, heightFt: 140 },
-  { x: 8150, y: 700, radiusM: 520, heightFt: 150 },
-  { x: 8600, y: 80, radiusM: 1000, heightFt: 150 },
-];
-
-const HILLS = [
-  { x: 1700, y: 1500, radiusM: 500, heightFt: 310 },
-  { x: 4300, y: 2100, radiusM: 550, heightFt: 400 },
-  { x: 6700, y: 2200, radiusM: 480, heightFt: 350 },
-  { x: 9200, y: 2000, radiusM: 600, heightFt: 440 },
-  { x: 3900, y: -800, radiusM: 520, heightFt: 270 },
-  { x: 9600, y: -1700, radiusM: 500, heightFt: 290 },
-];
-
-function bump(x, y, cx, cy, radiusM, heightFt) {
-  const dx = x - cx;
-  const dy = y - cy;
-  const d2 = (dx * dx + dy * dy) / (radiusM * radiusM);
-  if (d2 >= 1) return 0;
-  const t = 1 - d2;
-  return heightFt * t * t * (3 - 2 * t);
+// One dome contributes a cosine cap: full height at the centre,
+// easing to zero at the rim.
+function domeHeight(east, north, dome) {
+  const de = east - dome[0];
+  const dn = north - dome[1];
+  const dist = Math.sqrt(de * de + dn * dn);
+  if (dist >= dome[2]) return 0;
+  const t = dist / dome[2];
+  return dome[3] * 0.5 * (1 + Math.cos(Math.PI * t));
 }
 
-export function terrainHeightAt(x, y) {
-  let h = 0;
-  for (const isl of ISLANDS) h = Math.max(h, bump(x, y, isl.x, isl.y, isl.radiusM, isl.heightFt));
-  for (const hill of HILLS) h = Math.max(h, bump(x, y, hill.x, hill.y, hill.radiusM, hill.heightFt));
-  // Deterministic low relief so the coastlines are not perfect circles.
-  if (h > 4) h += 6 * Math.sin(x * 0.0041 + y * 0.0026) + 4 * Math.sin(x * 0.0012 - y * 0.0033);
-  // Flatten the ground under each strip so a landing roll is possible,
-  // and clear the approach corridor so the 3-degree glidepath is not
-  // buried in the island slope.
-  for (const s of STRIPS) {
-    const dx = x - s.x;
-    const dy = y - s.y;
-    if (dx * dx + dy * dy < 420 * 420) h = Math.min(h, s.elevFt);
-    const rad = (s.headingDeg * Math.PI) / 180;
-    const alongM = dx * Math.sin(rad) + dy * Math.cos(rad);
-    const sideM = dx * Math.cos(rad) - dy * Math.sin(rad);
-    if (alongM > -1700 && alongM < 350 && Math.abs(sideM) < 170) h = Math.min(h, s.elevFt + 8);
-  }
-  return Math.max(0, h);
+// Small deterministic ripple so coastlines wobble instead of tracing
+// perfect circles.
+function coastalRipple(east, north) {
+  return 5 * Math.sin(east * 0.0037 - north * 0.0029) + 3 * Math.cos(north * 0.0044 + east * 0.0011);
 }
 
-export function stripThreshold(strip) {
-  // Threshold is 150 m before the strip centre along its heading; the
-  // ideal touchdown point is the strip centre, 150 m past it.
-  const rad = (strip.headingDeg * Math.PI) / 180;
+// Unit vectors along and across a runway heading.
+export function runwayAxes(field) {
+  const rad = (field.hdgDeg * Math.PI) / 180;
   return {
-    x: strip.x - Math.sin(rad) * 150,
-    y: strip.y - Math.cos(rad) * 150,
+    alongE: Math.sin(rad),
+    alongN: Math.cos(rad),
+    acrossE: Math.cos(rad),
+    acrossN: -Math.sin(rad),
   };
 }
 
-export function stripByName(name) {
-  return STRIPS.find((s) => s.name === name);
+// Position of a world point in runway coordinates: metres past the
+// field centre along the runway, metres sideways from centreline.
+export function runwayLocal(field, east, north) {
+  const ax = runwayAxes(field);
+  const de = east - field.east;
+  const dn = north - field.north;
+  return {
+    alongM: de * ax.alongE + dn * ax.alongN,
+    sideM: de * ax.acrossE + dn * ax.acrossN,
+  };
+}
+
+// Threshold point: 150 m before the centre, on the approach side.
+export function thresholdPoint(field) {
+  const ax = runwayAxes(field);
+  return { east: field.east - ax.alongE * 150, north: field.north - ax.alongN * 150 };
+}
+
+export function fieldById(id) {
+  for (const f of FIELDS) if (f.id === id) return f;
+  return null;
+}
+
+// Ground height in feet. Near a field the domes are pressed flat to
+// field elevation, and the approach corridor is shaved so the
+// three-degree glidepath stays clear of the island slope.
+export function groundHeightFt(east, north) {
+  let h = 0;
+  for (const dome of DOMES) {
+    const v = domeHeight(east, north, dome);
+    if (v > h) h = v;
+  }
+  if (h > 5) h += coastalRipple(east, north);
+  for (const field of FIELDS) {
+    const de = east - field.east;
+    const dn = north - field.north;
+    const dist2 = de * de + dn * dn;
+    if (dist2 < 430 * 430) {
+      // Blend toward field elevation across the inner apron.
+      const blend = Math.min(1, Math.sqrt(dist2) / 430);
+      const flat = field.elevFt + blend * blend * 8;
+      if (h > flat) h = flat;
+    }
+    const local = runwayLocal(field, east, north);
+    if (local.alongM > -1750 && local.alongM < 320 && Math.abs(local.sideM) < 165) {
+      const cap = field.elevFt + 2;
+      if (h > cap) h = cap;
+    }
+  }
+  return h < 0 ? 0 : h;
 }

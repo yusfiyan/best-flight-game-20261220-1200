@@ -10,14 +10,14 @@ An island mail run in a chase view, built around four systems that feed each oth
 
 - **12 numbered rings**, diameter shrinking 80 m → 40 m at 420–960 ft; score 100 + up to 50 for a centered pass; skipping the active ring costs −150 and is shown on the HUD.
 - **Stall by cargo**: stall speed 52 kt empty, 58 kt with 1 sack, 64 kt with 2 sacks (+6 kt per sack). Below stall + 8 kt the airframe buffets — it shakes, sink grows, and score drains at 2 points per second; below stall the nose drops. Dropping a sack lowers the stall speed the moment it leaves. The stall-check screen (Tab) shows both cases against one speed tape.
-- **3 wind layers + gust**: 8 kt from 270° below 500 ft, 14 kt from 300° at 500–1000 ft, 22 kt from 330° above 1000 ft, plus a ±5 kt sinusoidal gust — rings sit in different layers, so altitude choice trades calm air against drift.
+- **3 wind layers + gust**: 8 kt below 500 ft, 14 kt at 500–1000 ft, 22 kt above 1000 ft, all from 300°, plus a ±5 kt sinusoidal gust — rings sit in different layers, so altitude choice trades calm air against drift.
 - **Fuel by throttle**: 180 units, burn = 0.11 + 0.28 × throttle^1.6 per second (0.25/s at 0.65 cruise, 0.39/s flat out). The reload detour at strip B makes the route long enough that flat-out flying runs dry; out of fuel you can still glide in, but there is no go-around.
 - **Cargo drops**: sacks fall under gravity with the current layer's wind drift; drop score 200 − 2 × distance in metres, +50 bullseye inside 25 m. A drop-cam inset and a predicted-impact reticle show where a sack released now would land.
 - **PAPI landing, graded on three numbers**: sink rate (fpm), alignment to the strip heading (degrees) and touchdown zone (metres from the ideal point 150 m past the threshold), grade = 100 − max(0, (sink − 150) / 10) − 4 × alignment − 0.15 × zone. On final the HUD projects the grade live from the same three numbers, with 2-white-2-red PAPI lights on the glidepath.
 - **3 island strips**, 600 m each (headings 090°, 140°, 270°) over deterministic island terrain; mission score: rings 1800 + drops 750 + landing 500 + fuel 200 + time 200 = 3450.
 - Keyboard + mouse (arrows/WASD pitch and roll, Shift/Ctrl throttle, Space drop sack, X skip ring, Tab stall check, mouse steers, click drops), fixed 1/60 s simulation, no network requests, no external assets.
 
-Validation: the deterministic autopilot (`node tools/autopilot-check.mjs`) flies the whole mission — takeoff, 12/12 rings, 3 drops, the strip-B reload, landing — scoring 2438/3450 (70.7%) with 13.4% fuel left and a landing grade of 94. Screenshot staging lives at `?shot=board|flight|stall|landing&seed=1`; `?autopilot=1` flies the validation mission in the browser; `node tools/browser-test.mjs` checks for console errors and re-flies the mission in-page.
+Validation: the deterministic autopilot (`node tools/autopilot-check.mjs`) flies the whole mission — takeoff, 12/12 rings, 3 drops, the strip-B reload, landing — scoring 2458/3450 (71.2%) with 26.1% fuel left and a landing grade of 65 (sink 208 fpm, alignment 0.5°, zone 183 m). Screenshot staging lives at `?shot=board|flight|stall|landing&seed=1`; `?autopilot=1` flies the validation mission in the browser; `node tools/browser-test.mjs` checks for console errors and re-flies the mission in-page.
 
 ## Run it
 

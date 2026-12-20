@@ -1,9 +1,10 @@
-// ISLAND POST hand-in program (Node 22, standard library only): the
-// game is this directory's game/ folder, plain static files a desktop
-// browser loads offline. The program copies game/ and screenshots/
-// from beside this file to /output and writes /output/dossier.json
-// with the vendored make.fun library, so two runs write the same
-// bytes. Outside the grader, MAKEFUN_OUTPUT_DIR stands in for /output:
+// ISLAND POST hand-in program (Node 22, standard library only).
+// The deliverable is the game/ folder beside this file: plain
+// static files a desktop browser loads offline. Running this
+// program stages game/ and screenshots/ into the output directory
+// and writes dossier.json there with the vendored make.fun library,
+// byte-for-byte the same on every run. The grader writes to
+// /output; locally, MAKEFUN_OUTPUT_DIR stands in for it:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
 import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
@@ -11,20 +12,30 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier, DossierError, type DossierCaps } from './vendor/makefun-game.ts';
 
-const here = fileURLToPath(new URL('.', import.meta.url));
-const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const entryDir = fileURLToPath(new URL('.', import.meta.url));
+const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-mkdirSync(out, { recursive: true });
-cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
-mkdirSync(join(out, 'screenshots'), { recursive: true });
-if (existsSync(join(here, 'screenshots'))) {
-  cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+// Mirror one entry folder into the output tree, creating the
+// destination first. A missing optional folder is skipped.
+function stageFolder(name: string, required: boolean): void {
+  const from = join(entryDir, name);
+  const to = join(outputDir, name);
+  mkdirSync(to, { recursive: true });
+  if (existsSync(from)) {
+    cpSync(from, to, { recursive: true });
+  } else if (required) {
+    throw new Error(`required folder missing: ${name}`);
+  }
 }
 
-// The scorer's own caps: only text_max_bytes shapes the bytes; the
-// others refuse an entry the scorer would refuse (more than 4
-// screenshots or one over 256 KiB; more than 993 entries in game/ or
-// 48 MiB of game files; a path under game/ over 1000 bytes).
+mkdirSync(outputDir, { recursive: true });
+stageFolder('game', true);
+stageFolder('screenshots', false);
+
+// Scorer caps. text_max_bytes shapes the dossier bytes; the rest
+// refuse up front what the scorer would refuse later: more than 4
+// screenshots or one over 256 KiB, more than 993 files under game/
+// or 48 MiB of game content, any game/ path over 1000 bytes.
 const caps: DossierCaps = {
   text_max_bytes: 163840,
   screenshots: { max: 4, max_bytes: 262144 },
@@ -34,7 +45,8 @@ const caps: DossierCaps = {
 };
 
 try {
-  writeFileSync(join(out, 'dossier.json'), buildDossier(out, caps));
+  const dossier = buildDossier(outputDir, caps);
+  writeFileSync(join(outputDir, 'dossier.json'), dossier);
 } catch (err) {
   if (!(err instanceof DossierError)) throw err;
   console.error(`main.ts: no dossier.json written: ${err.message}`);

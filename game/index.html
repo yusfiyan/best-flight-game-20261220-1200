@@ -5,14 +5,17 @@
 <link rel="icon" href="data:,">
 <title>ISLAND POST — 12 rings, cargo stall, PAPI landing</title>
 <style>
-  html, body { margin: 0; padding: 0; background: #0a1626; overflow: hidden; }
-  #game-canvas { display: block; width: 1280px; height: 480px; margin: 0 auto; }
-  #help-line { color: #cfe3ff; font: 14px system-ui, sans-serif; text-align: center; padding: 6px 0; }
+  body { margin: 0; background: #0a1626; overflow: hidden; font-family: system-ui, sans-serif; }
+  #stage { width: 1280px; margin: 0 auto; }
+  #game-canvas { display: block; width: 1280px; height: 480px; background: #0a1626; }
+  #controls { color: #cfe3ff; font-size: 14px; text-align: center; padding: 6px 0; }
 </style>
 </head>
 <body>
+<div id="stage">
 <canvas id="game-canvas" width="1280" height="480"></canvas>
-<div id="help-line">ISLAND POST · Enter fly · Tab stall check · Arrows/WASD pitch &amp; roll · Shift/Ctrl throttle · Space drop sack · X skip ring (-150) · Mouse steers, click drops · R restart · Land at B to reload sacks</div>
+<div id="controls">ISLAND POST · Enter fly · Tab stall check · Arrows/WASD pitch &amp; roll · Shift/Ctrl throttle · Space drop sack · X skip ring (−150) · Mouse steers, click drops · R restart · Land at B to reload sacks</div>
+</div>
 <script type="module" src="./main.js"></script>
 </body>
 </html>

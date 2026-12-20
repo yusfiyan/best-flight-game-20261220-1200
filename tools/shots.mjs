@@ -1,105 +1,130 @@
-// Take the four entry screenshots from real renders of the game in
-// headless Chrome: serve game/, open each ?shot= staging URL at
-// exactly 1280x480, and capture JPEGs that fit the 256 KiB gate cap.
+// Capture the four entry screenshots from live renders of the game
+// in headless Chrome. Each ?shot= staging URL is opened at exactly
+// 1280x480 and saved as a JPEG that fits the 256 KiB dossier cap.
 
 import { spawn } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const here = dirname(fileURLToPath(import.meta.url));
-const root = join(here, '..');
-const CHROME = process.env.CHROME ?? `${process.env.HOME}/.cache/ms-playwright/chromium-1255/chrome-linux64/chrome`;
-const SERVE_PORT = 8903;
-const CDP_PORT = 9335;
-const MAX_BYTES = 262144;
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const CHROME_BIN = process.env.CHROME ?? `${process.env.HOME}/.cache/ms-playwright/chromium-1255/chrome-linux64/chrome`;
+const HTTP_PORT = 8903;
+const DEBUG_PORT = 9335;
+const BYTE_CAP = 262144;
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function waitFor(fn, label, timeoutMs = 20000) {
-  const start = Date.now();
+async function pollUntil(probe, label, deadlineMs = 20000) {
+  const started = Date.now();
   for (;;) {
     try {
-      const value = await fn();
+      const value = await probe();
       if (value) return value;
-    } catch { /* keep polling */ }
-    if (Date.now() - start > timeoutMs) throw new Error(`timeout waiting for ${label}`);
-    await sleep(150);
+    } catch {
+      // Not up yet; keep polling until the deadline.
+    }
+    if (Date.now() - started > deadlineMs) throw new Error(`gave up waiting for ${label}`);
+    await pause(150);
   }
 }
 
-function connectCdp(wsUrl) {
-  return new Promise((resolve, reject) => {
-    const ws = new WebSocket(wsUrl);
-    let nextId = 1;
-    const pending = new Map();
-    ws.addEventListener('message', (event) => {
+// Minimal Chrome DevTools Protocol client over the page WebSocket.
+class CdpSession {
+  constructor(socket) {
+    this.socket = socket;
+    this.nextId = 1;
+    this.waiting = new Map();
+    socket.addEventListener('message', (event) => {
       const msg = JSON.parse(event.data);
-      if (msg.id && pending.has(msg.id)) {
-        const { resolve: res, reject: rej } = pending.get(msg.id);
-        pending.delete(msg.id);
-        if (msg.error) rej(new Error(JSON.stringify(msg.error)));
-        else res(msg.result);
+      if (msg.id && this.waiting.has(msg.id)) {
+        const { resolve, reject } = this.waiting.get(msg.id);
+        this.waiting.delete(msg.id);
+        if (msg.error) reject(new Error(JSON.stringify(msg.error)));
+        else resolve(msg.result);
       }
     });
-    ws.addEventListener('open', () => {
-      resolve({
-        send(method, params = {}) {
-          const id = nextId++;
-          return new Promise((res, rej) => {
-            pending.set(id, { resolve: res, reject: rej });
-            ws.send(JSON.stringify({ id, method, params }));
-          });
-        },
-        close() { ws.close(); },
-      });
+  }
+
+  static async connect(wsUrl) {
+    const socket = new WebSocket(wsUrl);
+    await new Promise((resolve, reject) => {
+      socket.addEventListener('open', resolve, { once: true });
+      socket.addEventListener('error', reject, { once: true });
     });
-    ws.addEventListener('error', reject);
-  });
+    return new CdpSession(socket);
+  }
+
+  call(method, params = {}) {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      this.waiting.set(id, { resolve, reject });
+      this.socket.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  async evaluate(expression) {
+    const reply = await this.call('Runtime.evaluate', { expression, returnByValue: true });
+    return reply.result.value;
+  }
+
+  close() {
+    this.socket.close();
+  }
+}
+
+async function launchBrowser() {
+  const server = spawn('node', ['serve.ts', '--port', String(HTTP_PORT)], { cwd: ROOT, stdio: 'ignore' });
+  const chrome = spawn(CHROME_BIN, [
+    '--headless=new',
+    '--disable-gpu',
+    '--no-sandbox',
+    '--hide-scrollbars',
+    `--remote-debugging-port=${DEBUG_PORT}`,
+    '--window-size=1280,480',
+    'about:blank',
+  ], { stdio: 'ignore' });
+  await pollUntil(async () => (await fetch(`http://127.0.0.1:${HTTP_PORT}/index.html`)).ok, 'game server');
+  await pollUntil(async () => {
+    const res = await fetch(`http://127.0.0.1:${DEBUG_PORT}/json/version`);
+    return res.ok ? res.json() : null;
+  }, 'chrome debug port');
+  const target = await pollUntil(async () => {
+    const res = await fetch(`http://127.0.0.1:${DEBUG_PORT}/json/new?about:blank`, { method: 'PUT' });
+    return res.ok ? res.json() : null;
+  }, 'chrome target');
+  const session = await CdpSession.connect(target.webSocketDebuggerUrl);
+  await session.call('Page.enable');
+  await session.call('Runtime.enable');
+  await session.call('Emulation.setDeviceMetricsOverride', { width: 1280, height: 480, deviceScaleFactor: 1, mobile: false });
+  return { server, chrome, session };
+}
+
+// Capture one frame, stepping JPEG quality down until it fits.
+async function captureFitted(session, filePath) {
+  for (let quality = 84; ; quality -= 12) {
+    const shot = await session.call('Page.captureScreenshot', { format: 'jpeg', quality, captureBeyondViewport: false });
+    const bytes = Buffer.from(shot.data, 'base64');
+    if (bytes.length <= BYTE_CAP || quality <= 30) {
+      writeFileSync(filePath, bytes);
+      return { bytes: bytes.length, quality };
+    }
+  }
 }
 
 async function main() {
-  const shots = JSON.parse(readFileSync(join(root, 'shots.json'), 'utf8'));
-  mkdirSync(join(root, 'screenshots'), { recursive: true });
-  const server = spawn('node', ['serve.ts', '--port', String(SERVE_PORT)], { cwd: root, stdio: 'ignore' });
-  const chrome = spawn(CHROME, [
-    '--headless=new', '--disable-gpu', '--no-sandbox', '--hide-scrollbars',
-    `--remote-debugging-port=${CDP_PORT}`, '--window-size=1280,480', 'about:blank',
-  ], { stdio: 'ignore' });
+  const shots = JSON.parse(readFileSync(join(ROOT, 'shots.json'), 'utf8'));
+  mkdirSync(join(ROOT, 'screenshots'), { recursive: true });
+  const { server, chrome, session } = await launchBrowser();
   try {
-    await waitFor(async () => (await fetch(`http://127.0.0.1:${SERVE_PORT}/index.html`)).ok, 'game server');
-    await waitFor(async () => {
-      const r = await fetch(`http://127.0.0.1:${CDP_PORT}/json/version`);
-      return r.ok ? r.json() : null;
-    }, 'chrome cdp');
-    const target = await waitFor(async () => {
-      const r = await fetch(`http://127.0.0.1:${CDP_PORT}/json/new?about:blank`, { method: 'PUT' });
-      return r.ok ? r.json() : null;
-    }, 'chrome target');
-    const cdp = await connectCdp(target.webSocketDebuggerUrl);
-    await cdp.send('Page.enable');
-    await cdp.send('Runtime.enable');
-    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 480, deviceScaleFactor: 1, mobile: false });
     for (const shot of shots) {
-      const url = `http://127.0.0.1:${SERVE_PORT}/index.html${shot.query}`;
-      await cdp.send('Page.navigate', { url });
-      await waitFor(async () => {
-        const r = await cdp.send('Runtime.evaluate', { expression: 'window.__islandPostReady === true', returnByValue: true });
-        return r.result.value === true;
-      }, `ready ${shot.name}`);
-      await sleep(700);
-      let quality = 84;
-      let data = null;
-      for (;;) {
-        const cap = await cdp.send('Page.captureScreenshot', { format: 'jpeg', quality, captureBeyondViewport: false });
-        data = Buffer.from(cap.data, 'base64');
-        if (data.length <= MAX_BYTES || quality <= 30) break;
-        quality -= 12;
-      }
-      writeFileSync(join(root, 'screenshots', shot.name), data);
-      console.log(`${shot.name}: ${data.length} bytes at jpeg quality ${quality}`);
+      await session.call('Page.navigate', { url: `http://127.0.0.1:${HTTP_PORT}/index.html${shot.query}` });
+      await pollUntil(async () => (await session.evaluate('window.__islandPostReady === true')) === true, `ready ${shot.name}`);
+      await pause(700);
+      const result = await captureFitted(session, join(ROOT, 'screenshots', shot.name));
+      console.log(`${shot.name}: ${result.bytes} bytes at jpeg quality ${result.quality}`);
     }
-    cdp.close();
+    session.close();
   } finally {
     chrome.kill();
     server.kill();
