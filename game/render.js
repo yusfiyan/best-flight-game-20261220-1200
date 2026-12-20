@@ -8,7 +8,7 @@
 // (runway trapezoid, PAPI lights, three-number projected grade).
 
 import { GATES, FIELDS, DROP_ZONES, groundHeightFt, fieldById, thresholdPoint, runwayAxes } from './course.js';
-import { stallKtFor, layerWindKt, burnPerSecond, predictImpact, WIND_FROM_DEG } from './flight-model.js';
+import { stallKtFor, layerWindKt, burnPerSecond, predictImpact, WIND_FROM_DEG, SHAKE_BAND_KT } from './flight-model.js';
 import { arrivalGrade } from './scoring.js';
 import { gateApproachDir } from './main.js';
 
@@ -94,14 +94,30 @@ const HUD_ZONES = [
   { x: 500, y: 270, w: 280, h: 140 },
 ];
 
-function worldLabel(ctx, str, cx, baselineY, size, color) {
+// Flight-HUD zones: the cause-and-effect chain band across the
+// top, instruments below it on the left, wind and drop cam on the
+// right, mission strip along the bottom, aeroplane centre-low.
+const FLIGHT_ZONES = [
+  { x: 10, y: 4, w: 1260, h: 112 },
+  { x: 10, y: 118, w: 368, h: 282 },
+  { x: 888, y: 118, w: 382, h: 126 },
+  { x: 888, y: 246, w: 382, h: 154 },
+  { x: 10, y: 404, w: 1260, h: 68 },
+  { x: 470, y: 215, w: 340, h: 195 },
+];
+
+function hudZonesFor(state) {
+  return state.phase === 'final' || state.phase === 'rollout' ? HUD_ZONES : FLIGHT_ZONES;
+}
+
+function worldLabel(ctx, str, cx, baselineY, size, color, zones = HUD_ZONES) {
   ctx.font = `bold ${size}px system-ui, sans-serif`;
   const w = ctx.measureText(str).width + 20;
   const h = size + 16;
   const x = cx - w / 2;
   const y = baselineY - h + 4;
   if (x < 4 || x + w > VIEW_W - 4 || y < 4 || y + h > VIEW_H - 4) return;
-  for (const z of HUD_ZONES) {
+  for (const z of zones) {
     if (x < z.x + z.w && x + w > z.x && y < z.y + z.h && y + h > z.y) return;
   }
   ctx.fillStyle = 'rgba(6, 20, 38, 0.82)';
@@ -168,7 +184,7 @@ function runwayQuad(cam, field, halfWidthM) {
   };
 }
 
-function drawRunway(ctx, cam, field) {
+function drawRunway(ctx, cam, field, state) {
   const centre = projectPoint(cam, field.east, field.north, field.elevFt + 2);
   if (!centre || centre.forwardM > 6500) return;
   let halfWidth = 30;
@@ -244,7 +260,7 @@ function drawRunway(ctx, cam, field) {
     return projectPoint(cam, w.east, w.north, field.elevFt + 30);
   })();
   if (labelAnchor && labelAnchor.forwardM < 5200) {
-    worldLabel(ctx, `STRIP ${field.id}`, labelAnchor.x, labelAnchor.y, 26, '#ffffff');
+    worldLabel(ctx, `STRIP ${field.id}`, labelAnchor.x, labelAnchor.y, 26, '#ffffff', hudZonesFor(state));
   }
 }
 
@@ -276,7 +292,7 @@ function drawGates(ctx, cam, state) {
     if (!rim) return;
     const active = i === state.gateIdx;
     ctx.strokeStyle = active ? '#ffd23f' : 'rgba(255,255,255,0.75)';
-    ctx.lineWidth = active ? 11 : 4;
+    ctx.lineWidth = active ? 14 : 4;
     ctx.beginPath();
     ctx.moveTo(rim[0].x, rim[0].y);
     for (let k = 1; k < rim.length; k++) ctx.lineTo(rim[k].x, rim[k].y);
@@ -288,9 +304,9 @@ function drawGates(ctx, cam, state) {
       ctx.moveTo(rim[0].x, rim[0].y);
       for (let k = 1; k < rim.length; k++) ctx.lineTo(rim[k].x, rim[k].y);
       ctx.stroke();
-      worldLabel(ctx, `RING ${gate.id} · ${gate.openingM} M`, centre.x, centre.y - (gate.openingM / 2) * centre.scale - 8, 26, '#ffd23f');
+      worldLabel(ctx, `RING ${gate.id} · ${gate.openingM} M`, centre.x, centre.y - (gate.openingM / 2) * centre.scale - 8, 26, '#ffd23f', hudZonesFor(state));
     } else if (i === state.gateIdx + 1) {
-      worldLabel(ctx, `RING ${gate.id}`, centre.x, centre.y - (gate.openingM / 2) * centre.scale - 8, 22, '#ffffff');
+      worldLabel(ctx, `RING ${gate.id}`, centre.x, centre.y - (gate.openingM / 2) * centre.scale - 8, 22, '#ffffff', hudZonesFor(state));
     }
   });
 }
@@ -313,7 +329,7 @@ function drawDropZones(ctx, cam, state) {
     ctx.moveTo(centre.x, centre.y - radiusPx * 0.42);
     ctx.lineTo(centre.x, centre.y + radiusPx * 0.42);
     ctx.stroke();
-    worldLabel(ctx, done ? `D${zone.id} DONE` : `DROP D${zone.id}`, centre.x, centre.y - radiusPx * 0.42 - 10, 24, done ? '#7be382' : '#ffb3ab');
+    worldLabel(ctx, done ? `D${zone.id} DONE` : `DROP D${zone.id}`, centre.x, centre.y - radiusPx * 0.42 - 10, 24, done ? '#7be382' : '#ffb3ab', hudZonesFor(state));
   }
   // Predicted-impact reticle: where a sack released now would land.
   if (state.reticle) {
@@ -385,11 +401,15 @@ function drawPapiLights(ctx, cam, state) {
 function drawAeroplane(ctx, state) {
   const p = state.plane;
   const cx = VIEW_W / 2;
-  const cy = 362;
+  // Staging may lift and enlarge the silhouette so the aeroplane
+  // and the sacks in its hold stay readable in a shrunk frame.
+  const cy = state.planeCy ?? 362;
+  const planeScale = state.planeScale ?? 1;
   const shakeX = p.shake > 0 ? Math.sin(p.clock * 31) * 5 * p.shake : 0;
   const shakeY = p.shake > 0 ? Math.cos(p.clock * 27) * 4 * p.shake : 0;
   ctx.save();
   ctx.translate(cx + shakeX, cy + shakeY);
+  ctx.scale(planeScale, planeScale);
   ctx.rotate(((p.bankDeg * 0.55) * Math.PI) / 180);
   // Wing: one broad trapezoid, 540 px tip to tip.
   ctx.fillStyle = '#e8b13c';
@@ -458,33 +478,76 @@ function drawAeroplane(ctx, state) {
   ctx.restore();
 }
 
-// --- HUD: instruments, mission strip, drop cam --------------------------------------
+// --- HUD: chain panel, instruments, mission strip, drop cam -------------------------
+// The cause-and-effect chain in one band across the top: sacks
+// aboard set the stall, dropping sacks lowers it again, and the
+// speed margin grows by the same amount. Every number comes from
+// the flight model, so the band stays true at any load: with one
+// sack the falling stall reads as a single number, and empty it
+// reads as the lightest case.
+function drawChainPanel(ctx, state) {
+  const p = state.plane;
+  const stallNow = stallKtFor(p.sacks);
+  const stallEmpty = stallKtFor(0);
+  const marginNow = Math.round(p.iasKt) - stallNow;
+  const marginEmpty = Math.round(p.iasKt) - stallEmpty;
+  const fallingStall = p.sacks >= 2
+    ? `${stallKtFor(p.sacks - 1)}→${stallEmpty} KT`
+    : `${stallEmpty} KT`;
+  const steps = [
+    { big: `${p.sacks} SACK${p.sacks === 1 ? '' : 'S'}`, small: 'ABOARD NOW', edge: '#8fc0ee', bigColor: '#ffffff' },
+    { big: `STALL ${stallNow}`, small: `BUFFET UNDER ${stallNow + SHAKE_BAND_KT}`, edge: '#ff5d5d', bigColor: '#ffb3ab' },
+    p.sacks > 0
+      ? { big: 'DROP 1', small: 'SACK BY SACK', edge: '#ffd23f', bigColor: '#ffd23f' }
+      : { big: 'LIGHTEST', small: 'HOLD EMPTY', edge: '#ffd23f', bigColor: '#ffd23f' },
+    { big: fallingStall, small: p.sacks > 0 ? 'STALL FALLS' : 'LOWEST STALL', edge: '#8fc0ee', bigColor: '#ffffff' },
+    { big: p.sacks > 0 ? `${marginNow}→${marginEmpty} KT` : `${marginEmpty} KT`, small: 'SPEED MARGIN', edge: '#7be382', bigColor: '#7be382' },
+  ];
+  plate(ctx, 14, 8, 1252, 104);
+  const boxW = 228;
+  const gap = 23;
+  const startX = 24;
+  steps.forEach((step, i) => {
+    const x = startX + i * (boxW + gap);
+    ctx.fillStyle = 'rgba(10, 32, 56, 0.95)';
+    ctx.fillRect(x, 18, boxW, 84);
+    ctx.strokeStyle = step.edge;
+    ctx.lineWidth = 4;
+    ctx.strokeRect(x, 18, boxW, 84);
+    write(ctx, step.big, x + boxW / 2, 66, 44, step.bigColor, 'center');
+    write(ctx, step.small, x + boxW / 2, 94, 24, '#9fd0ff', 'center');
+    if (i < steps.length - 1) {
+      write(ctx, '→', x + boxW + gap / 2, 72, 40, '#ffffff', 'center');
+    }
+  });
+}
+
 function drawInstruments(ctx, state) {
   const p = state.plane;
-  plate(ctx, 14, 12, 392, 362);
+  plate(ctx, 14, 122, 360, 274);
   const rows = [
     ['ALT · FT', `${Math.round(p.altFt)}`],
     ['SPD · KT', `${Math.round(p.iasKt)}`],
     ['HDG · DEG', `${String(Math.round(p.hdgDeg) % 360).padStart(3, '0')}`],
   ];
   rows.forEach((row, i) => {
-    const y = 120 + i * 108;
-    write(ctx, row[0], 30, y - 58, 22, '#9fd0ff');
-    write(ctx, row[1], 150, y, 100, '#ffffff');
+    const y = 196 + i * 82;
+    write(ctx, row[0], 28, y - 58, 20, '#9fd0ff');
+    write(ctx, row[1], 150, y, 96, '#ffffff');
   });
   if (p.stalled) {
-    write(ctx, 'STALL', 30, 360, 30, '#ff5d5d');
+    write(ctx, 'STALL', 262, 388, 26, '#ff5d5d');
   } else if (p.shake > 0.05) {
-    write(ctx, 'BUFFET', 30, 360, 30, '#ffd23f');
+    write(ctx, 'BUFFET', 246, 388, 26, '#ffd23f');
   }
 }
 
 function drawWindScorePanel(ctx, state) {
   const p = state.plane;
-  plate(ctx, 876, 12, 390, 128);
-  write(ctx, `WIND ${Math.round(p.windKtNow)} KT FROM ${WIND_FROM_DEG}°`, 892, 52, 32);
-  write(ctx, `LAYER ${Math.round(p.altFt)} FT → ${layerWindKt(p.altFt)} KT`, 892, 90, 26, '#9fd0ff');
-  write(ctx, `SCORE ${state.total}`, 892, 126, 30, '#7be382');
+  plate(ctx, 892, 122, 374, 118);
+  write(ctx, `WIND ${Math.round(p.windKtNow)} KT FROM ${WIND_FROM_DEG}°`, 908, 164, 30);
+  write(ctx, `LAYER ${Math.round(p.altFt)} FT → ${layerWindKt(p.altFt)} KT`, 908, 198, 24, '#9fd0ff');
+  write(ctx, `SCORE ${state.total}`, 908, 230, 28, '#7be382');
 }
 
 function drawMissionStrip(ctx, state) {
@@ -499,10 +562,10 @@ function drawMissionStrip(ctx, state) {
 function drawDropCam(ctx, state) {
   const zone = DROP_ZONES.find((z) => !state.dropped.includes(z.id));
   if (!zone) return;
-  const x = 886;
-  const y = 246;
-  const w = 380;
-  const h = 150;
+  const x = 892;
+  const y = 250;
+  const w = 374;
+  const h = 146;
   plate(ctx, x, y, w, h);
   write(ctx, `DROP CAM · D${zone.id}`, x + 14, y + 30, 24, '#ffd23f');
   const impact = predictImpact(state.plane);
@@ -540,20 +603,21 @@ function drawDropCam(ctx, state) {
   write(ctx, `IMPACT ${missM} M OFF`, x + w - 14, y + 58, 22, '#ffffff', 'right');
 }
 
-function drawBanner(ctx, state) {
+function drawBanner(ctx, state, topY = 16) {
   if (!state.banner) return;
   ctx.font = 'bold 30px system-ui, sans-serif';
   const w = ctx.measureText(state.banner).width + 36;
-  plate(ctx, VIEW_W / 2 - w / 2, 16, w, 48);
-  write(ctx, state.banner, VIEW_W / 2, 50, 30, '#ffd23f', 'center');
+  plate(ctx, VIEW_W / 2 - w / 2, topY, w, 48);
+  write(ctx, state.banner, VIEW_W / 2, topY + 34, 30, '#ffd23f', 'center');
 }
 
 function drawFlightHud(ctx, state) {
+  drawChainPanel(ctx, state);
   drawInstruments(ctx, state);
   drawWindScorePanel(ctx, state);
   drawDropCam(ctx, state);
   drawMissionStrip(ctx, state);
-  drawBanner(ctx, state);
+  drawBanner(ctx, state, 122);
 }
 
 // --- Arrival HUD -----------------------------------------------------------------------
@@ -844,7 +908,7 @@ export function drawScene(ctx, state) {
     ctx.fill();
   }
   drawTerrain(ctx, cam);
-  for (const field of FIELDS) drawRunway(ctx, cam, field);
+  for (const field of FIELDS) drawRunway(ctx, cam, field, state);
   drawPapiLights(ctx, cam, state);
   drawGates(ctx, cam, state);
   drawDropZones(ctx, cam, state);

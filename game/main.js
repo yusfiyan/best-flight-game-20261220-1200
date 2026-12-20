@@ -62,6 +62,8 @@ export function createMission() {
     legIdx: 0,
     prevSide: null,
     camOverride: null,
+    planeCy: null,
+    planeScale: null,
   };
 }
 
@@ -438,16 +440,18 @@ export function stageShot(state, shot) {
     state.phase = 'brief';
     Object.assign(p, { clock: 0, fuelLeft: 180, sacks: 2 });
   } else if (shot === 'flight') {
-    // Two hundred metres short of gate 7 on its approach line, both
-    // sacks still aboard: gate, instruments, mission strip and the
-    // drop-cam inset all share the frame.
+    // One hundred and fifty metres short of gate 7 on its approach
+    // line, both sacks still aboard, flying slightly below the ring
+    // centre so the enlarged aeroplane threads the lower half of
+    // the ring: chain band, gate, instruments, mission strip and
+    // the drop-cam inset all share the frame.
     const gate = GATES[6];
     const { dirE, dirN } = gateApproachDir(6);
     state.phase = 'fly';
     Object.assign(p, {
-      east: gate.east - dirE * 200,
-      north: gate.north - dirN * 200,
-      altFt: 920,
+      east: gate.east - dirE * 150,
+      north: gate.north - dirN * 150,
+      altFt: 900,
       hdgDeg: ((Math.atan2(dirE, dirN) * 180) / Math.PI + 360) % 360,
       iasKt: 92,
       lever: 0.65,
@@ -463,7 +467,9 @@ export function stageShot(state, shot) {
     p.windKtNow = windPushKt(p.altFt, p.clock).kt;
     state.gateIdx = 6;
     state.gatePts = [138, 124, 131, 118, 142, 109];
-    state.camOverride = { backM: 80, upFt: 38, focal: 980 };
+    state.camOverride = { backM: 70, upFt: 134, focal: 950 };
+    state.planeCy = 330;
+    state.planeScale = 1.25;
     refreshTotal(state);
   } else if (shot === 'stall') {
     state.screen = 'stall';
