@@ -2,7 +2,10 @@
 // deterministic autopilot (pure model imports, no DOM) and enforce
 // the rebuild gates — mission finished, 12/12 rings, 3 drops, the
 // strip-B reload used, score 55-75% of 3450, fuel left 10-35%,
-// landing grade at least 60.
+// landing grade at least 60. The engine-heat system is reported
+// alongside: peak temperature and seconds spent power-limited, so
+// the run shows the autopilot managing heat rather than ignoring
+// it.
 
 import { createMission, stepMission, buildPlan, autopilotCtl, STEP_SEC } from '../game/main.js';
 import { MAX_TOTAL } from '../game/scoring.js';
@@ -15,18 +18,24 @@ function flyMission() {
   const plan = buildPlan();
   const stepCap = 60 * 900;
   let steps = 0;
+  let peakTemp = 0;
+  let limitedSecs = 0;
+  let capSecs = 0;
   while (state.phase !== 'done' && steps < stepCap) {
     stepMission(state, autopilotCtl(state, plan), STEP_SEC);
     steps += 1;
+    const p = state.plane;
+    if (p.engineTemp > peakTemp) peakTemp = p.engineTemp;
+    if (p.heatLimited) limitedSecs += STEP_SEC;
+    if (p.engineTemp >= 82) capSecs += STEP_SEC;
     if (process.env.TRACE && steps % 1200 === 0) {
-      const p = state.plane;
-      console.log(`t=${Math.round(p.clock)} phase=${state.phase} leg=${state.legIdx} gate=${state.gateIdx} pos=${Math.round(p.east)},${Math.round(p.north)} alt=${Math.round(p.altFt)} ias=${Math.round(p.iasKt)} hdg=${Math.round(p.hdgDeg)} fuel=${Math.round(p.fuelLeft)} sacks=${p.sacks} dropped=${state.dropped} reloaded=${state.reloaded} banner=${state.banner}`);
+      console.log(`t=${Math.round(p.clock)} phase=${state.phase} leg=${state.legIdx} gate=${state.gateIdx} pos=${Math.round(p.east)},${Math.round(p.north)} alt=${Math.round(p.altFt)} ias=${Math.round(p.iasKt)} hdg=${Math.round(p.hdgDeg)} fuel=${Math.round(p.fuelLeft)} temp=${Math.round(p.engineTemp)}${p.heatLimited ? ' LIMITED' : ''} sacks=${p.sacks} dropped=${state.dropped} reloaded=${state.reloaded} banner=${state.banner}`);
     }
   }
-  return state;
+  return { state, peakTemp, limitedSecs, capSecs };
 }
 
-const final = flyMission();
+const { state: final, peakTemp, limitedSecs, capSecs } = flyMission();
 const ledger = final.breakdown;
 const scorePct = ledger ? (ledger.total / MAX_TOTAL) * 100 : 0;
 const fuelPct = (final.plane.fuelLeft / 180) * 100;
@@ -47,6 +56,10 @@ console.log(JSON.stringify({
   fuelLeft: Math.round(final.plane.fuelLeft * 10) / 10,
   fuelPct: Math.round(fuelPct * 10) / 10,
   grade,
+  peakTemp: Math.round(peakTemp * 10) / 10,
+  limitedSecs: Math.round(limitedSecs * 10) / 10,
+  heatCapSecs: Math.round(capSecs * 10) / 10,
+  finalTemp: Math.round(final.plane.engineTemp * 10) / 10,
 }, null, 2));
 
 const gates = {

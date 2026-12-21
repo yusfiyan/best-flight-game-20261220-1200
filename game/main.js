@@ -49,6 +49,7 @@ export function createMission() {
     arrival: null,
     projection: null,
     reloaded: false,
+    wasHeatLimited: false,
     shakeSecs: 0,
     total: 0,
     breakdown: null,
@@ -228,6 +229,14 @@ export function stepMission(state, ctl, dt) {
   }
   state.plane = advancePlane(p, ctl, dt);
   const np = state.plane;
+  // Announce limiter transitions: engaging costs climb power,
+  // releasing restores it, and the pilot should know which.
+  if (np.heatLimited && !state.wasHeatLimited) {
+    showBanner(state, 'ENGINE HOT · POWER LIMITED · THR CAP 55%', 3);
+  } else if (!np.heatLimited && state.wasHeatLimited) {
+    showBanner(state, 'ENGINE COOL · FULL POWER', 3);
+  }
+  state.wasHeatLimited = np.heatLimited;
   if (!np.grounded && np.shake > 0.05) state.shakeSecs += np.shake * dt;
   if (np.grounded) {
     np.altFt = homeField(np).elevFt;
@@ -444,7 +453,11 @@ export function stageShot(state, shot) {
     // line, both sacks still aboard, flying slightly below the ring
     // centre so the enlarged aeroplane threads the lower half of
     // the ring: chain band, gate, instruments, mission strip and
-    // the drop-cam inset all share the frame.
+    // the drop-cam inset all share the frame. The engine is staged
+    // hot — 94 degrees at 92% throttle, six degrees under the
+    // power limit — so the heat tradeoff reads in the same frame:
+    // keep the lever up and thrust caps at 55% (81 kt, a 17 kt
+    // margin over the 64 kt stall), ease off and it cools.
     const gate = GATES[6];
     const { dirE, dirN } = gateApproachDir(6);
     state.phase = 'fly';
@@ -454,7 +467,9 @@ export function stageShot(state, shot) {
       altFt: 900,
       hdgDeg: ((Math.atan2(dirE, dirN) * 180) / Math.PI + 360) % 360,
       iasKt: 92,
-      lever: 0.65,
+      lever: 0.92,
+      engineTemp: 94,
+      heatLimited: false,
       fuelLeft: 118,
       sacks: 2,
       clock: 210,
@@ -486,6 +501,8 @@ export function stageShot(state, shot) {
       hdgDeg: 270,
       iasKt: 72,
       lever: 0.34,
+      engineTemp: 48,
+      heatLimited: false,
       fuelLeft: 57,
       sacks: 0,
       clock: 330,

@@ -6,13 +6,31 @@
 // 8 kt near the surface, 14 kt in the middle band, 22 kt up high,
 // all from 300 degrees with a slow gust riding on top. The tank
 // holds 180 and burns 0.11 + 0.28 * lever^1.6 per second, so speed
-// is bought with endurance. Pure functions only: the node checks
-// import this module directly.
+// is bought with endurance. The engine runs hot at high throttle:
+// temperature climbs with the square of the lever and cools toward
+// ambient when the lever comes back. At 100 the power limiter caps
+// thrust at 55% until the engine cools to 80, so a long full-
+// throttle climb trades speed margin over the stall for height.
+// Pure functions only: the node checks import this module directly.
 
 export const KT_IN_MS = 0.514444;
 export const TANK_SIZE = 180;
 export const SHAKE_BAND_KT = 8;
 export const WIND_FROM_DEG = 300;
+
+// Engine heat: dT/dt = HEAT_RISE * lever^2 - HEAT_COOL * (T -
+// HEAT_AMBIENT), so the equilibrium temperature is HEAT_AMBIENT +
+// (HEAT_RISE / HEAT_COOL) * lever^2 = 30 + 115 * lever^2. Cruise
+// lever (0.65-0.75) settles at 79-95, already warm; full throttle
+// (lever 0.92) settles near 127 and crosses the limit in about
+// fourteen seconds from cruise temperature, so a sustained climb
+// has to be flown with the temperature in mind.
+export const HEAT_AMBIENT = 30;
+export const HEAT_RISE = 5.75;
+export const HEAT_COOL = 0.05;
+export const HEAT_LIMIT = 100;
+export const HEAT_RECOVER = 80;
+export const HEAT_CAP_LEVER = 0.55;
 
 const GRAVITY = 9.81;
 const MS_IN_FPM = 196.85;
@@ -58,6 +76,32 @@ export function gustKtAt(clock) {
 // Fuel burn per second at a throttle-lever setting (0..1).
 export function burnPerSecond(lever) {
   return 0.11 + 0.28 * Math.pow(lever, 1.6);
+}
+
+// The speed a thrust setting can sustain in level flight. The
+// heat limiter caps thrust at HEAT_CAP_LEVER, which sustains
+// 81 kt: with two sacks aboard that leaves 17 kt over the stall,
+// and any climb pitch eats into it.
+export function sustainKtFor(thrust) {
+  return 16 + 132 * Math.pow(thrust, 1.18);
+}
+
+// Temperature the engine settles at for a held lever setting.
+export function heatEquilibrium(lever) {
+  return HEAT_AMBIENT + (HEAT_RISE / HEAT_COOL) * lever * lever;
+}
+
+// One heat step: quadratic heating from the lever, linear cooling
+// toward ambient, and the limiter latch — it engages at HEAT_LIMIT
+// and only releases once the engine has cooled to HEAT_RECOVER, so
+// the cap cannot chatter on and off at the threshold.
+export function advanceHeat(temp, limited, lever, dt) {
+  const rate = HEAT_RISE * lever * lever - HEAT_COOL * (temp - HEAT_AMBIENT);
+  const nextTemp = temp + rate * dt;
+  let nextLimited = limited;
+  if (!nextLimited && nextTemp >= HEAT_LIMIT) nextLimited = true;
+  if (nextLimited && nextTemp <= HEAT_RECOVER) nextLimited = false;
+  return { temp: nextTemp, limited: nextLimited };
 }
 
 // Wind push in knots along east/north axes, gust included. Wind
@@ -108,6 +152,8 @@ export function spawnPlane(cfg) {
     pitchDeg: 0,
     bankDeg: 0,
     lever: cfg.lever ?? 0,
+    engineTemp: cfg.engineTemp ?? HEAT_AMBIENT,
+    heatLimited: false,
     fuelLeft: TANK_SIZE,
     sacks: cfg.sacks ?? 2,
     vsFpm: 0,
@@ -130,7 +176,15 @@ export function advancePlane(prev, ctl, dt) {
   if (p.fuelLeft > 0) {
     p.fuelLeft = Math.max(0, p.fuelLeft - burnPerSecond(p.lever) * dt);
   }
-  const thrust = p.fuelLeft > 0 ? p.lever : 0;
+  // Heat follows the lever the engine is actually fed: a dry tank
+  // makes no heat. While the limiter is latched, thrust is capped
+  // at HEAT_CAP_LEVER even though the lever (and the burn) stay
+  // high — holding full throttle against the limiter wastes fuel.
+  const heat = advanceHeat(p.engineTemp, p.heatLimited, p.fuelLeft > 0 ? p.lever : 0, dt);
+  p.engineTemp = heat.temp;
+  p.heatLimited = heat.limited;
+  let thrust = p.fuelLeft > 0 ? p.lever : 0;
+  if (p.heatLimited) thrust = Math.min(thrust, HEAT_CAP_LEVER);
 
   // Attitude follows the stick at limited rates; bank caps at 45.
   const pitchGoal = clampTo(ctl.pitch, -1, 1) * 22;
@@ -149,9 +203,11 @@ export function advancePlane(prev, ctl, dt) {
     p.pitchDeg = approach(p.pitchDeg, -13, 42 * dt);
   }
 
-  // Airspeed relaxes toward the speed the lever can sustain; pitch
-  // trades speed for height, buffet drag bleeds it away.
-  const sustainKt = 16 + 132 * Math.pow(thrust, 1.18);
+  // Airspeed relaxes toward the speed the thrust can sustain;
+  // pitch trades speed for height, buffet drag bleeds it away.
+  // Under the heat limiter the sustain speed drops to 81 kt, so a
+  // climb held at high pitch decays toward the buffet band.
+  const sustainKt = sustainKtFor(thrust);
   let accel;
   if (p.grounded) {
     accel = thrust > 0.05 ? (sustainKt - p.iasKt) * 0.34 : -p.iasKt * 0.85;
@@ -229,7 +285,13 @@ export function steerTrack(p, trackDeg, wantAltFt, wantKt) {
   const altGap = wantAltFt - p.altFt;
   const pitch = clampTo(altGap / 280, -0.6, 1);
   const targetKt = altGap > 220 ? wantKt - 9 : wantKt;
-  const lever = clampTo(0.65 + (targetKt - p.iasKt) * 0.034 + Math.max(0, altGap) * 0.0002, 0.16, 0.92);
+  // Heat management: as the engine approaches the limit the
+  // autopilot caps its own lever — 0.80 from 82 degrees, 0.72
+  // from 88 — trading climb rate for cooling margin so the power
+  // limiter never has to intervene. Both caps still sustain over
+  // 100 kt, well clear of the buffet band.
+  const heatCap = p.engineTemp >= 88 ? 0.72 : p.engineTemp >= 82 ? 0.8 : 0.92;
+  const lever = clampTo(0.65 + (targetKt - p.iasKt) * 0.034 + Math.max(0, altGap) * 0.0002, 0.16, heatCap);
   return { pitch, roll, lever, hdgGapDeg: hdgGap };
 }
 

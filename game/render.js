@@ -8,7 +8,7 @@
 // (runway trapezoid, PAPI lights, three-number projected grade).
 
 import { GATES, FIELDS, DROP_ZONES, groundHeightFt, fieldById, thresholdPoint, runwayAxes } from './course.js';
-import { stallKtFor, layerWindKt, burnPerSecond, predictImpact, WIND_FROM_DEG, SHAKE_BAND_KT } from './flight-model.js';
+import { stallKtFor, layerWindKt, burnPerSecond, predictImpact, sustainKtFor, WIND_FROM_DEG, SHAKE_BAND_KT, HEAT_AMBIENT, HEAT_RISE, HEAT_COOL, HEAT_LIMIT, HEAT_RECOVER, HEAT_CAP_LEVER } from './flight-model.js';
 import { arrivalGrade } from './scoring.js';
 import { gateApproachDir } from './main.js';
 
@@ -100,8 +100,8 @@ const HUD_ZONES = [
 const FLIGHT_ZONES = [
   { x: 10, y: 4, w: 1260, h: 112 },
   { x: 10, y: 118, w: 368, h: 282 },
-  { x: 888, y: 118, w: 382, h: 126 },
-  { x: 888, y: 246, w: 382, h: 154 },
+  { x: 888, y: 118, w: 382, h: 150 },
+  { x: 888, y: 268, w: 382, h: 132 },
   { x: 10, y: 404, w: 1260, h: 68 },
   { x: 470, y: 215, w: 340, h: 195 },
 ];
@@ -531,30 +531,61 @@ function drawInstruments(ctx, state) {
     ['HDG · DEG', `${String(Math.round(p.hdgDeg) % 360).padStart(3, '0')}`],
   ];
   rows.forEach((row, i) => {
-    const y = 196 + i * 82;
-    write(ctx, row[0], 28, y - 58, 20, '#9fd0ff');
-    write(ctx, row[1], 150, y, 96, '#ffffff');
+    const y = 186 + i * 62;
+    write(ctx, row[0], 28, y - 44, 19, '#9fd0ff');
+    write(ctx, row[1], 150, y, 72, '#ffffff');
   });
   if (p.stalled) {
-    write(ctx, 'STALL', 262, 388, 26, '#ff5d5d');
+    write(ctx, 'STALL', 262, 248, 24, '#ff5d5d');
   } else if (p.shake > 0.05) {
-    write(ctx, 'BUFFET', 246, 388, 26, '#ffd23f');
+    write(ctx, 'BUFFET', 246, 248, 24, '#ffd23f');
   }
+  // Engine temperature: the fourth instrument. The number turns
+  // amber as it nears the limit and red while the limiter is
+  // latched; the bar runs to 130 with a tick at the limit, and
+  // the status word says which side of it the engine is on.
+  const temp = Math.round(p.engineTemp);
+  const tempColor = p.heatLimited ? '#ff5d5d' : temp >= 82 ? '#ffb35c' : '#ffffff';
+  write(ctx, `TEMP · LIMIT ${HEAT_LIMIT}`, 28, 342, 19, '#9fd0ff');
+  write(ctx, `${temp}`, 150, 390, 64, tempColor);
+  const status = p.heatLimited ? 'LIMITED' : temp >= 82 ? 'HOT' : 'POWER OK';
+  write(ctx, status, 240, 356, 21, tempColor);
+  write(ctx, `THR ${Math.round(p.lever * 100)}%`, 240, 380, 21, '#9fd0ff');
+  const barX = 240;
+  const barW = 118;
+  const barY = 386;
+  ctx.fillStyle = 'rgba(143, 192, 238, 0.25)';
+  ctx.fillRect(barX, barY, barW, 8);
+  ctx.fillStyle = tempColor;
+  ctx.fillRect(barX, barY, Math.min(barW, (barW * temp) / 130), 8);
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(barX + (barW * HEAT_LIMIT) / 130 - 1, barY - 3, 2, 14);
 }
 
 function drawWindScorePanel(ctx, state) {
   const p = state.plane;
-  plate(ctx, 892, 122, 374, 118);
-  write(ctx, `WIND ${Math.round(p.windKtNow)} KT FROM ${WIND_FROM_DEG}°`, 908, 164, 30);
-  write(ctx, `LAYER ${Math.round(p.altFt)} FT → ${layerWindKt(p.altFt)} KT`, 908, 198, 24, '#9fd0ff');
-  write(ctx, `SCORE ${state.total}`, 908, 230, 28, '#7be382');
+  plate(ctx, 892, 122, 374, 142);
+  write(ctx, `WIND ${Math.round(p.windKtNow)} KT FROM ${WIND_FROM_DEG}°`, 908, 158, 30);
+  write(ctx, `LAYER ${Math.round(p.altFt)} FT → ${layerWindKt(p.altFt)} KT`, 908, 190, 24, '#9fd0ff');
+  write(ctx, `SCORE ${state.total}`, 908, 220, 28, '#7be382');
+  // The heat consequence in numbers: at the limit thrust caps at
+  // 55%, which sustains 81 kt — the margin over the current stall
+  // is what the pilot stands to lose by staying hot.
+  const limitedKt = Math.round(sustainKtFor(HEAT_CAP_LEVER));
+  const limitedMargin = limitedKt - stallKtFor(p.sacks);
+  const capPct = Math.round(HEAT_CAP_LEVER * 100);
+  if (p.heatLimited) {
+    write(ctx, `LIMITED · ${limitedKt} KT MAX · MARGIN ${limitedMargin}`, 908, 250, 22, '#ff5d5d');
+  } else {
+    write(ctx, `CAP ${capPct}% → ${limitedKt} KT · MARGIN ${limitedMargin}`, 908, 250, 22, '#ffb35c');
+  }
 }
 
 function drawMissionStrip(ctx, state) {
   const p = state.plane;
   plate(ctx, 14, 408, 1252, 60);
   const ringText = state.gateIdx >= GATES.length ? 'RINGS DONE' : `RING ${state.gateIdx + 1}/12`;
-  write(ctx, `${ringText} · SACKS ${p.sacks} · STALL ${stallKtFor(p.sacks)} KT · FUEL ${Math.round(p.fuelLeft)}/180`, VIEW_W / 2, 450, 42, '#ffffff', 'center');
+  write(ctx, `${ringText} · SACKS ${p.sacks} · STALL ${stallKtFor(p.sacks)} KT · TEMP ${Math.round(p.engineTemp)}/${HEAT_LIMIT} · FUEL ${Math.round(p.fuelLeft)}/180`, VIEW_W / 2, 450, 38, '#ffffff', 'center');
 }
 
 // Top-down drop camera: the next drop zone, the predicted impact
@@ -563,9 +594,9 @@ function drawDropCam(ctx, state) {
   const zone = DROP_ZONES.find((z) => !state.dropped.includes(z.id));
   if (!zone) return;
   const x = 892;
-  const y = 250;
+  const y = 272;
   const w = 374;
-  const h = 146;
+  const h = 124;
   plate(ctx, x, y, w, h);
   write(ctx, `DROP CAM · D${zone.id}`, x + 14, y + 30, 24, '#ffd23f');
   const impact = predictImpact(state.plane);
@@ -750,11 +781,19 @@ function drawBoardPanels(ctx) {
   write(ctx, `WIND FROM ${WIND_FROM_DEG}°`, x + 16, 246, 27, '#9fd0ff');
   write(ctx, 'SURFACE–500 FT · 8 KT', x + 16, 276, 25);
   write(ctx, '500–1000 FT · 14 KT · ABOVE · 22 KT', x + 16, 306, 25);
-  plate(ctx, x, 332, w, 118);
-  write(ctx, 'FUEL 180 · MAX SCORE 3450', x + 16, 364, 26, '#9fd0ff');
-  write(ctx, `BURN 0.11+0.28·THR^1.6 · ${burnPerSecond(0.65).toFixed(2)}/S`, x + 16, 394, 23);
-  write(ctx, 'RINGS 1800 · DROPS 750 · LAND 500', x + 16, 422, 23);
-  write(ctx, 'FUEL 200 · TIME 200 · SKIP −150', x + 16, 448, 23);
+  plate(ctx, x, 332, w, 140);
+  write(ctx, 'FUEL 180 · MAX SCORE 3450', x + 16, 358, 25, '#9fd0ff');
+  write(ctx, `BURN 0.11+0.28·THR^1.6 · ${burnPerSecond(0.65).toFixed(2)}/S`, x + 16, 382, 21);
+  // Engine heat, stated as its equilibrium so the tradeoff is
+  // arithmetic, not flavour: temperature settles at 30 + 115·THR²,
+  // the limiter caps thrust at 55% from 100 until it cools to 80,
+  // and 55% thrust sustains 81 kt.
+  const heatEq = Math.round(HEAT_RISE / HEAT_COOL);
+  const limitedKt = Math.round(sustainKtFor(HEAT_CAP_LEVER));
+  write(ctx, `HEAT ${HEAT_AMBIENT}+${heatEq}·THR^2 · LIMIT ${HEAT_LIMIT}`, x + 16, 404, 21, '#ffb35c');
+  write(ctx, `THR CAP ${Math.round(HEAT_CAP_LEVER * 100)}% → ${limitedKt} KT · COOLS TO ${HEAT_RECOVER}`, x + 16, 426, 21, '#ffb35c');
+  write(ctx, 'RINGS 1800 · DROPS 750 · LAND 500', x + 16, 448, 21);
+  write(ctx, 'FUEL 200 · TIME 200 · SKIP −150', x + 16, 468, 21);
 }
 
 export function drawMissionBoard(ctx) {
