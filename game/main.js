@@ -6,7 +6,7 @@
 // screenshot scenes. Simulation runs at a fixed 1/60 s step.
 
 import { GATES, FIELDS, DROP_ZONES, SACK_CAPACITY, groundHeightFt, fieldById, thresholdPoint, runwayAxes, runwayLocal } from './course.js';
-import { spawnPlane, advancePlane, predictImpact, steerToPoint, followLine, angleGapDeg, stallKtFor, windPushKt } from './flight-model.js';
+import { spawnPlane, advancePlane, predictImpact, steerToPoint, followLine, angleGapDeg, stallKtFor, effectiveStallKt, FLAP_DOWN_DEG, windPushKt } from './flight-model.js';
 import { gatePoints, dropPoints, arrivalGrade, tallyMission } from './scoring.js';
 import { drawScene } from './render.js';
 
@@ -112,7 +112,7 @@ export function releaseSack(state) {
   p.sacks -= 1;
   const impact = predictImpact(p);
   state.falling.push({ east: p.east, north: p.north, altFt: p.altFt, impact, fallLeft: impact.fallSec, scored: false });
-  showBanner(state, `SACK AWAY · STALL NOW ${stallKtFor(p.sacks)} KT`);
+  showBanner(state, `SACK AWAY · STALL NOW ${effectiveStallKt(p.sacks, p.flapDeg)} KT`);
   return true;
 }
 
@@ -222,6 +222,12 @@ export function stepMission(state, ctl, dt) {
     refreshTotal(state);
   }
   if (ctl.drop) releaseSack(state);
+  // The F key toggles the flap lever; the banner states the new
+  // effective stall so the trade is announced, not silent.
+  if (ctl.flapToggle) {
+    p.flapDeg = p.flapDeg >= FLAP_DOWN_DEG ? 0 : FLAP_DOWN_DEG;
+    showBanner(state, `FLAPS ${p.flapDeg}° · STALL ${effectiveStallKt(p.sacks, p.flapDeg)} KT`, 2.8);
+  }
   if (ctl.lever !== undefined) {
     p.lever = Math.max(0, Math.min(1, ctl.lever));
   } else if (ctl.leverDelta) {
@@ -250,7 +256,7 @@ export function stepMission(state, ctl, dt) {
       np.sacks = SACK_CAPACITY;
       state.reloaded = true;
       state.phase = 'roll-b';
-      showBanner(state, `RELOADED · SACKS ${SACK_CAPACITY} · STALL ${stallKtFor(SACK_CAPACITY)} KT`, 3);
+      showBanner(state, `RELOADED · SACKS ${SACK_CAPACITY} · STALL ${effectiveStallKt(SACK_CAPACITY, np.flapDeg)} KT`, 3);
     }
     if (state.phase === 'rollout' && np.iasKt < 20) {
       state.phase = 'done';
@@ -309,6 +315,10 @@ function finalCtl(state, field) {
   const aglFt = p.altFt - field.elevFt;
   const wantKt = aglFt < 140 ? 70 : 79;
   const ctl = followLine(p, lineStart, ax.alongE, ax.alongN, glideAltFt, wantKt);
+  // Final approach is flown flapped: the 8 kt of stall relief is
+  // worth more at 70 kt than the 12 kt of drag costs, and the
+  // flapped wing touches down slower and steadier.
+  ctl.flapDeg = FLAP_DOWN_DEG;
   if (aglFt < 30) {
     // Firm flare: about -205 fpm of sink trades a few grade points
     // for a short, placed float instead of a long drift.
@@ -381,7 +391,7 @@ function dropLegCtl(state, leg) {
   // Release as the predicted impact crosses the marker, low and
   // centred on the run-in line.
   if (!leg.looping && impactAlong >= 662 && impactAlong < 726 && Math.abs(impactSide) < 46 && p.altFt < 420) {
-    return { pitch: 0, roll: 0, lever: 0.62, drop: true };
+    return { pitch: 0, roll: 0, lever: 0.62, flapDeg: p.flapDeg, drop: true };
   }
   if (impactAlong >= 726 || planeAlong > 980) leg.looping = true;
   if (leg.looping) {
@@ -389,14 +399,23 @@ function dropLegCtl(state, leg) {
     if (planeAlong < 140) leg.looping = false;
     else return back;
   }
-  return followLine(p, leg.runIn, leg.dirE, leg.dirN, 330, 82);
+  // The run-in is slow precision work at 82 kt and 330 ft: flap
+  // down gives a steadier platform (effective stall 56 kt with
+  // two sacks, 50 with one) and the drag helps hold the speed
+  // instead of surging through the release window.
+  const runIn = followLine(p, leg.runIn, leg.dirE, leg.dirN, 330, 82);
+  runIn.flapDeg = FLAP_DOWN_DEG;
+  return runIn;
 }
 
 export function autopilotCtl(state, plan) {
   const p = state.plane;
   if (state.phase === 'roll-a' || state.phase === 'roll-b') {
     // Rotate from 64 kt so the nose is already up at liftoff speed.
-    return { pitch: p.iasKt >= 64 ? 0.55 : 0, roll: 0, lever: 0.92 };
+    // The roll itself is flown clean (flap drag only slows the
+    // acceleration); the margin rule lowers flap the moment the
+    // climb-out margin over the 64 kt stall runs thin.
+    return { pitch: p.iasKt >= 64 ? 0.55 : 0, roll: 0, lever: 0.92, flapDeg: 0 };
   }
   if (state.phase === 'reload-roll' || state.phase === 'rollout' || state.phase === 'done') {
     return { pitch: 0, roll: 0, lever: 0 };
@@ -453,11 +472,15 @@ export function stageShot(state, shot) {
     // line, both sacks still aboard, flying slightly below the ring
     // centre so the enlarged aeroplane threads the lower half of
     // the ring: chain band, gate, instruments, mission strip and
-    // the drop-cam inset all share the frame. The engine is staged
-    // hot — 94 degrees at 92% throttle, six degrees under the
-    // power limit — so the heat tradeoff reads in the same frame:
-    // keep the lever up and thrust caps at 55% (81 kt, a 17 kt
-    // margin over the 64 kt stall), ease off and it cools.
+    // the drop-cam inset all share the frame. Flaps are down for
+    // the threading: at 76 kt the clean margin over the 64 kt
+    // stall is 12 kt, and the flapped stall of 56 kt stretches it
+    // to 20 kt — the drag and burn price is stated in the chain
+    // band beside the relief. The engine is staged hot — 94
+    // degrees, six under the power limit — so the heat tradeoff
+    // reads in the same frame: keep the lever up and thrust caps
+    // at 55% (69 kt flapped, a 13 kt margin over the 56 kt stall),
+    // ease off and it cools.
     const gate = GATES[6];
     const { dirE, dirN } = gateApproachDir(6);
     state.phase = 'fly';
@@ -466,8 +489,9 @@ export function stageShot(state, shot) {
       north: gate.north - dirN * 150,
       altFt: 900,
       hdgDeg: ((Math.atan2(dirE, dirN) * 180) / Math.PI + 360) % 360,
-      iasKt: 92,
-      lever: 0.92,
+      iasKt: 76,
+      lever: 0.88,
+      flapDeg: FLAP_DOWN_DEG,
       engineTemp: 94,
       heatLimited: false,
       fuelLeft: 118,
@@ -492,7 +516,9 @@ export function stageShot(state, shot) {
     Object.assign(p, { clock: 0, fuelLeft: 180, sacks: 2 });
   } else if (shot === 'landing') {
     // Short final to field C: runway centred, PAPI on path, the
-    // projected grade carrying its three live numbers.
+    // projected grade carrying its three live numbers. Flaps are
+    // down as the autopilot flies every final: with the hold
+    // empty the flapped stall is 44 kt, a 28 kt margin at 72 kt.
     state.phase = 'final';
     Object.assign(p, {
       east: 8950,
@@ -501,6 +527,7 @@ export function stageShot(state, shot) {
       hdgDeg: 270,
       iasKt: 72,
       lever: 0.34,
+      flapDeg: FLAP_DOWN_DEG,
       engineTemp: 48,
       heatLimited: false,
       fuelLeft: 57,
@@ -552,8 +579,10 @@ function bootBrowser() {
   const keys = new Set();
   let mouseSteer = null;
   let mouseDrop = false;
+  let flapPending = false;
   addEventListener('keydown', (e) => {
     keys.add(e.code);
+    if (e.code === 'KeyF' && !e.repeat) flapPending = true;
     if (e.code === 'Tab') {
       e.preventDefault();
       state.screen = state.screen === 'stall' ? (state.phase === 'brief' ? 'board' : null) : 'stall';
@@ -596,8 +625,10 @@ function bootBrowser() {
             leverDelta: (keys.has('ShiftLeft') || keys.has('ShiftRight') ? 0.55 : 0) - (keys.has('ControlLeft') || keys.has('ControlRight') ? 0.55 : 0),
             drop: keys.has('Space') || mouseDrop,
             skip: keys.has('KeyX'),
+            flapToggle: flapPending,
           };
           mouseDrop = false;
+          flapPending = false;
         }
         stepMission(state, ctl, STEP_SEC);
       }

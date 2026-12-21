@@ -11,6 +11,11 @@
 // ambient when the lever comes back. At 100 the power limiter caps
 // thrust at 55% until the engine cools to 80, so a long full-
 // throttle climb trades speed margin over the stall for height.
+// Flaps are the low-speed lever: lowering them to 20 degrees
+// drops the effective stall by 8 kt (two sacks: 64 to 56), but
+// the deflected surface drags — sustain speed falls 12 kt and
+// fuel burn rises 25% while they are down — so flap is bought
+// with speed and endurance, exactly when the margin is thin.
 // Pure functions only: the node checks import this module directly.
 
 export const KT_IN_MS = 0.514444;
@@ -32,25 +37,45 @@ export const HEAT_LIMIT = 100;
 export const HEAT_RECOVER = 80;
 export const HEAT_CAP_LEVER = 0.55;
 
+// Flaps: one lever, two positions. Down at 20 degrees the wing
+// stalls 8 kt slower at any load; the price is 12 kt of sustain
+// speed and a quarter more fuel burn for as long as they stay
+// down. The autopilot lowers them when the clean speed margin
+// over the stall shrinks under 12 kt (and on final approach),
+// and raises them again once the margin is back over 16 kt.
+export const FLAP_DOWN_DEG = 20;
+export const FLAP_STALL_RELIEF_KT = 8;
+export const FLAP_DRAG_KT = 12;
+export const FLAP_BURN_MULT = 1.25;
+
 const GRAVITY = 9.81;
 const MS_IN_FPM = 196.85;
 
-// Stall speed for a given number of sacks in the hold.
+// Stall speed for a given number of sacks in the hold, clean wing.
 export function stallKtFor(sacks) {
   return 52 + 6 * sacks;
 }
 
-// How hard the airframe is shaking at this speed and load: 0 in
-// clean air, rising to 1 at the stall itself.
-export function shakeAmount(iasKt, sacks) {
-  const margin = iasKt - stallKtFor(sacks);
+// Effective stall with the flap lever where it is: flaps down at
+// 20 degrees relieve the stall by FLAP_STALL_RELIEF_KT at every
+// load — 52 to 44 empty, 58 to 50 with one sack, 64 to 56 with
+// two. This is the number the buffet band and the stall itself
+// are measured against.
+export function effectiveStallKt(sacks, flapDeg = 0) {
+  return stallKtFor(sacks) - (flapDeg >= FLAP_DOWN_DEG ? FLAP_STALL_RELIEF_KT : 0);
+}
+
+// How hard the airframe is shaking at this speed, load and flap
+// setting: 0 in clean air, rising to 1 at the effective stall.
+export function shakeAmount(iasKt, sacks, flapDeg = 0) {
+  const margin = iasKt - effectiveStallKt(sacks, flapDeg);
   if (margin >= SHAKE_BAND_KT) return 0;
   const depth = (SHAKE_BAND_KT - margin) / SHAKE_BAND_KT;
   return depth > 1 ? 1 : depth;
 }
 
-export function isStalled(iasKt, sacks) {
-  return iasKt < stallKtFor(sacks);
+export function isStalled(iasKt, sacks, flapDeg = 0) {
+  return iasKt < effectiveStallKt(sacks, flapDeg);
 }
 
 // Layer table: [ceilingFt, windKt]. The top layer is open-ended.
@@ -74,16 +99,23 @@ export function gustKtAt(clock) {
 }
 
 // Fuel burn per second at a throttle-lever setting (0..1).
-export function burnPerSecond(lever) {
-  return 0.11 + 0.28 * Math.pow(lever, 1.6);
+// Flaps down, the same speed costs a quarter more fuel: drag
+// has to be paid for at the tank as well as at the wing.
+export function burnPerSecond(lever, flapDeg = 0) {
+  const clean = 0.11 + 0.28 * Math.pow(lever, 1.6);
+  return flapDeg >= FLAP_DOWN_DEG ? clean * FLAP_BURN_MULT : clean;
 }
 
 // The speed a thrust setting can sustain in level flight. The
 // heat limiter caps thrust at HEAT_CAP_LEVER, which sustains
-// 81 kt: with two sacks aboard that leaves 17 kt over the stall,
-// and any climb pitch eats into it.
-export function sustainKtFor(thrust) {
-  return 16 + 132 * Math.pow(thrust, 1.18);
+// 81 kt clean: with two sacks aboard that leaves 17 kt over the
+// stall, and any climb pitch eats into it. Flaps down subtract
+// FLAP_DRAG_KT from whatever the thrust can sustain — under the
+// limiter that is 69 kt, still 13 kt over the flapped 56 kt
+// stall with two sacks, which is the trade the flap lever makes.
+export function sustainKtFor(thrust, flapDeg = 0) {
+  const clean = 16 + 132 * Math.pow(thrust, 1.18);
+  return flapDeg >= FLAP_DOWN_DEG ? clean - FLAP_DRAG_KT : clean;
 }
 
 // Temperature the engine settles at for a held lever setting.
@@ -156,6 +188,7 @@ export function spawnPlane(cfg) {
     heatLimited: false,
     fuelLeft: TANK_SIZE,
     sacks: cfg.sacks ?? 2,
+    flapDeg: cfg.flapDeg ?? 0,
     vsFpm: 0,
     shake: 0,
     stalled: false,
@@ -171,10 +204,14 @@ export function spawnPlane(cfg) {
 export function advancePlane(prev, ctl, dt) {
   const p = { ...prev };
   p.clock += dt;
+  // The flap lever is a state, not a rate: a control that names
+  // a flap setting moves it there this step; controls that do
+  // not mention flaps leave the lever where it was.
+  if (ctl.flapDeg !== undefined) p.flapDeg = ctl.flapDeg >= FLAP_DOWN_DEG ? FLAP_DOWN_DEG : 0;
 
   // Fuel first: an empty tank means no thrust, whatever the lever.
   if (p.fuelLeft > 0) {
-    p.fuelLeft = Math.max(0, p.fuelLeft - burnPerSecond(p.lever) * dt);
+    p.fuelLeft = Math.max(0, p.fuelLeft - burnPerSecond(p.lever, p.flapDeg) * dt);
   }
   // Heat follows the lever the engine is actually fed: a dry tank
   // makes no heat. While the limiter is latched, thrust is capped
@@ -192,9 +229,12 @@ export function advancePlane(prev, ctl, dt) {
   p.pitchDeg = approach(p.pitchDeg, pitchGoal, 30 * dt);
   p.bankDeg = approach(p.bankDeg, bankGoal, 62 * dt);
 
-  // Buffet judder rides on top of the commanded attitude.
-  p.shake = p.grounded ? 0 : shakeAmount(p.iasKt, p.sacks);
-  p.stalled = !p.grounded && isStalled(p.iasKt, p.sacks);
+  // Buffet judder rides on top of the commanded attitude. Both
+  // the shake and the stall are judged against the effective
+  // (flapped) stall, so lowering flap in the buffet band can
+  // fly the aeroplane back into clean air at the same speed.
+  p.shake = p.grounded ? 0 : shakeAmount(p.iasKt, p.sacks, p.flapDeg);
+  p.stalled = !p.grounded && isStalled(p.iasKt, p.sacks, p.flapDeg);
   if (p.shake > 0) {
     p.pitchDeg += Math.sin(p.clock * 8.3) * 16 * p.shake * dt;
     p.bankDeg += Math.cos(p.clock * 6.1 + 0.7) * 22 * p.shake * dt;
@@ -207,7 +247,9 @@ export function advancePlane(prev, ctl, dt) {
   // pitch trades speed for height, buffet drag bleeds it away.
   // Under the heat limiter the sustain speed drops to 81 kt, so a
   // climb held at high pitch decays toward the buffet band.
-  const sustainKt = sustainKtFor(thrust);
+  // Flaps down pull the sustain speed 12 kt lower still — the
+  // drag side of the flap trade, felt here as slower accel.
+  const sustainKt = sustainKtFor(thrust, p.flapDeg);
   let accel;
   if (p.grounded) {
     accel = thrust > 0.05 ? (sustainKt - p.iasKt) * 0.34 : -p.iasKt * 0.85;
@@ -292,7 +334,17 @@ export function steerTrack(p, trackDeg, wantAltFt, wantKt) {
   // 100 kt, well clear of the buffet band.
   const heatCap = p.engineTemp >= 88 ? 0.72 : p.engineTemp >= 82 ? 0.8 : 0.92;
   const lever = clampTo(0.65 + (targetKt - p.iasKt) * 0.034 + Math.max(0, altGap) * 0.0002, 0.16, heatCap);
-  return { pitch, roll, lever, hdgGapDeg: hdgGap };
+  // Flap management: lower the flaps when the clean margin over
+  // the stall is thin (under 12 kt — climb-out, slow ring work),
+  // raise them once 16 kt of margin is back, so the lever does
+  // not chatter at one speed. Final approach and the drop
+  // run-in override this and hold flap down for their slow,
+  // precise work.
+  const marginCleanKt = p.iasKt - stallKtFor(p.sacks);
+  const flapDeg = p.flapDeg >= FLAP_DOWN_DEG
+    ? (marginCleanKt < 16 ? FLAP_DOWN_DEG : 0)
+    : (marginCleanKt < 12 ? FLAP_DOWN_DEG : 0);
+  return { pitch, roll, lever, flapDeg, hdgGapDeg: hdgGap };
 }
 
 // Steer toward a point. Returns the control plus range to the point.

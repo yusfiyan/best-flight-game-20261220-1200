@@ -1,14 +1,16 @@
 // ISLAND POST — renderer.
 // Four surfaces carry the evidence, each drawn so its numbers stay
 // legible when the frame is shrunk to a quarter: the mission board
-// (route map, stall table, wind layers, fuel, score split), the
-// chase view (large aeroplane, large active ring, big-digit
-// instruments, mission strip, drop-cam inset), the stall check
-// (two load cases against one speed tape), and the arrival view
-// (runway trapezoid, PAPI lights, three-number projected grade).
+// (route map, stall and flap table, wind layers, fuel, score
+// split), the chase view (large aeroplane with deflected flap
+// surfaces, large active ring, big-digit instruments, mission
+// strip, drop-cam inset), the stall check (three load cases —
+// empty, full, full with flap — against one speed tape), and the
+// arrival view (runway trapezoid, PAPI lights, three-number
+// projected grade, flapped stall stated beside it).
 
 import { GATES, FIELDS, DROP_ZONES, groundHeightFt, fieldById, thresholdPoint, runwayAxes } from './course.js';
-import { stallKtFor, layerWindKt, burnPerSecond, predictImpact, sustainKtFor, WIND_FROM_DEG, SHAKE_BAND_KT, HEAT_AMBIENT, HEAT_RISE, HEAT_COOL, HEAT_LIMIT, HEAT_RECOVER, HEAT_CAP_LEVER } from './flight-model.js';
+import { stallKtFor, effectiveStallKt, layerWindKt, burnPerSecond, predictImpact, sustainKtFor, WIND_FROM_DEG, SHAKE_BAND_KT, HEAT_AMBIENT, HEAT_RISE, HEAT_COOL, HEAT_LIMIT, HEAT_RECOVER, HEAT_CAP_LEVER, FLAP_DOWN_DEG, FLAP_STALL_RELIEF_KT, FLAP_DRAG_KT } from './flight-model.js';
 import { arrivalGrade } from './scoring.js';
 import { gateApproachDir } from './main.js';
 
@@ -74,6 +76,18 @@ function write(ctx, str, x, y, size, color = '#ffffff', align = 'left') {
   ctx.font = `bold ${size}px system-ui, sans-serif`;
   ctx.textAlign = align;
   ctx.fillText(str, x, y);
+}
+
+// Centred text that shrinks to fit its box, so a longer evidence
+// string narrows the type instead of spilling over the plate.
+function fitWrite(ctx, str, cx, y, maxSize, maxW, color = '#ffffff') {
+  let size = maxSize;
+  ctx.font = `bold ${size}px system-ui, sans-serif`;
+  while (size > 12 && ctx.measureText(str).width > maxW) {
+    size -= 2;
+    ctx.font = `bold ${size}px system-ui, sans-serif`;
+  }
+  write(ctx, str, cx, y, size, color, 'center');
 }
 
 function tracePolygon(ctx, pts) {
@@ -425,6 +439,31 @@ function drawAeroplane(ctx, state) {
   ctx.strokeStyle = '#8a6414';
   ctx.lineWidth = 3;
   ctx.stroke();
+  // Flap surfaces on the trailing edge: with flap down they
+  // droop below the wing line as two darker panels with a
+  // hinge gap, so the deflection the HUD claims is visible
+  // on the aeroplane itself; flap up leaves a clean edge.
+  if (p.flapDeg >= FLAP_DOWN_DEG) {
+    ctx.fillStyle = '#c78f1f';
+    for (const side of [-1, 1]) {
+      tracePolygon(ctx, [
+        { x: side * 72, y: 44 },
+        { x: side * 236, y: 44 },
+        { x: side * 224, y: 66 },
+        { x: side * 82, y: 66 },
+      ]);
+      ctx.fill();
+      ctx.strokeStyle = '#6e4a17';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+    }
+    ctx.strokeStyle = '#6e4a17';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(-236, 44);
+    ctx.lineTo(236, 44);
+    ctx.stroke();
+  }
   // Fuselage.
   ctx.fillStyle = '#f4f6f8';
   tracePolygon(ctx, [
@@ -480,23 +519,32 @@ function drawAeroplane(ctx, state) {
 
 // --- HUD: chain panel, instruments, mission strip, drop cam -------------------------
 // The cause-and-effect chain in one band across the top: sacks
-// aboard set the stall, dropping sacks lowers it again, and the
-// speed margin grows by the same amount. Every number comes from
-// the flight model, so the band stays true at any load: with one
-// sack the falling stall reads as a single number, and empty it
-// reads as the lightest case.
+// aboard set the clean stall, the flap lever relieves it by
+// 8 kt at the price of drag and burn, dropping sacks lowers it
+// again, and the speed margin grows by the same amount. Every
+// number comes from the flight model, so the band stays true
+// at any load and either flap setting.
 function drawChainPanel(ctx, state) {
   const p = state.plane;
-  const stallNow = stallKtFor(p.sacks);
-  const stallEmpty = stallKtFor(0);
+  const flapped = p.flapDeg >= FLAP_DOWN_DEG;
+  const stallClean = stallKtFor(p.sacks);
+  const stallNow = effectiveStallKt(p.sacks, p.flapDeg);
+  const stallEmpty = effectiveStallKt(0, p.flapDeg);
   const marginNow = Math.round(p.iasKt) - stallNow;
   const marginEmpty = Math.round(p.iasKt) - stallEmpty;
   const fallingStall = p.sacks >= 2
-    ? `${stallKtFor(p.sacks - 1)}→${stallEmpty} KT`
+    ? `${effectiveStallKt(p.sacks - 1, p.flapDeg)}→${stallEmpty} KT`
     : `${stallEmpty} KT`;
   const steps = [
     { big: `${p.sacks} SACK${p.sacks === 1 ? '' : 'S'}`, small: 'ABOARD NOW', edge: '#8fc0ee', bigColor: '#ffffff' },
-    { big: `STALL ${stallNow}`, small: `BUFFET UNDER ${stallNow + SHAKE_BAND_KT}`, edge: '#ff5d5d', bigColor: '#ffb3ab' },
+    {
+      big: flapped ? `${stallClean}→${stallNow} KT` : `${stallClean} KT`,
+      small: `STALL · BUFFET <${stallNow + SHAKE_BAND_KT}`,
+      edge: '#ff5d5d', bigColor: '#ffb3ab',
+    },
+    flapped
+      ? { big: `FLAPS ${FLAP_DOWN_DEG}°`, small: `DRAG −${FLAP_DRAG_KT} · BURN +25%`, edge: '#57d7ff', bigColor: '#57d7ff' }
+      : { big: 'FLAPS UP', small: `F · STALL −${FLAP_STALL_RELIEF_KT} KT`, edge: '#57d7ff', bigColor: '#9fd0ff' },
     p.sacks > 0
       ? { big: 'DROP 1', small: 'SACK BY SACK', edge: '#ffd23f', bigColor: '#ffd23f' }
       : { big: 'LIGHTEST', small: 'HOLD EMPTY', edge: '#ffd23f', bigColor: '#ffd23f' },
@@ -504,8 +552,8 @@ function drawChainPanel(ctx, state) {
     { big: p.sacks > 0 ? `${marginNow}→${marginEmpty} KT` : `${marginEmpty} KT`, small: 'SPEED MARGIN', edge: '#7be382', bigColor: '#7be382' },
   ];
   plate(ctx, 14, 8, 1252, 104);
-  const boxW = 228;
-  const gap = 23;
+  const boxW = 188;
+  const gap = 20;
   const startX = 24;
   steps.forEach((step, i) => {
     const x = startX + i * (boxW + gap);
@@ -514,10 +562,10 @@ function drawChainPanel(ctx, state) {
     ctx.strokeStyle = step.edge;
     ctx.lineWidth = 4;
     ctx.strokeRect(x, 18, boxW, 84);
-    write(ctx, step.big, x + boxW / 2, 66, 44, step.bigColor, 'center');
-    write(ctx, step.small, x + boxW / 2, 94, 24, '#9fd0ff', 'center');
+    fitWrite(ctx, step.big, x + boxW / 2, 64, 40, boxW - 14, step.bigColor);
+    fitWrite(ctx, step.small, x + boxW / 2, 94, 21, boxW - 12, '#9fd0ff');
     if (i < steps.length - 1) {
-      write(ctx, '→', x + boxW + gap / 2, 72, 40, '#ffffff', 'center');
+      write(ctx, '→', x + boxW + gap / 2, 72, 34, '#ffffff', 'center');
     }
   });
 }
@@ -539,6 +587,15 @@ function drawInstruments(ctx, state) {
     write(ctx, 'STALL', 262, 248, 24, '#ff5d5d');
   } else if (p.shake > 0.05) {
     write(ctx, 'BUFFET', 246, 248, 24, '#ffd23f');
+  }
+  // Flap lever state in the label column under the heading
+  // label: down at 20 degrees in cyan, up in muted blue, so
+  // the lever position is an instrument reading and not only
+  // a chain-panel claim.
+  if (p.flapDeg >= FLAP_DOWN_DEG) {
+    write(ctx, `FLAP ${FLAP_DOWN_DEG}°`, 28, 294, 21, '#57d7ff');
+  } else {
+    write(ctx, 'FLAP UP', 28, 294, 21, '#9fd0ff');
   }
   // Engine temperature: the fourth instrument. The number turns
   // amber as it nears the limit and red while the limiter is
@@ -569,10 +626,11 @@ function drawWindScorePanel(ctx, state) {
   write(ctx, `LAYER ${Math.round(p.altFt)} FT → ${layerWindKt(p.altFt)} KT`, 908, 190, 24, '#9fd0ff');
   write(ctx, `SCORE ${state.total}`, 908, 220, 28, '#7be382');
   // The heat consequence in numbers: at the limit thrust caps at
-  // 55%, which sustains 81 kt — the margin over the current stall
-  // is what the pilot stands to lose by staying hot.
-  const limitedKt = Math.round(sustainKtFor(HEAT_CAP_LEVER));
-  const limitedMargin = limitedKt - stallKtFor(p.sacks);
+  // 55%, which sustains 81 kt clean (69 kt with flap drag) — the
+  // margin over the current effective stall is what the pilot
+  // stands to lose by staying hot.
+  const limitedKt = Math.round(sustainKtFor(HEAT_CAP_LEVER, p.flapDeg));
+  const limitedMargin = limitedKt - effectiveStallKt(p.sacks, p.flapDeg);
   const capPct = Math.round(HEAT_CAP_LEVER * 100);
   if (p.heatLimited) {
     write(ctx, `LIMITED · ${limitedKt} KT MAX · MARGIN ${limitedMargin}`, 908, 250, 22, '#ff5d5d');
@@ -585,7 +643,11 @@ function drawMissionStrip(ctx, state) {
   const p = state.plane;
   plate(ctx, 14, 408, 1252, 60);
   const ringText = state.gateIdx >= GATES.length ? 'RINGS DONE' : `RING ${state.gateIdx + 1}/12`;
-  write(ctx, `${ringText} · SACKS ${p.sacks} · STALL ${stallKtFor(p.sacks)} KT · TEMP ${Math.round(p.engineTemp)}/${HEAT_LIMIT} · FUEL ${Math.round(p.fuelLeft)}/180`, VIEW_W / 2, 450, 38, '#ffffff', 'center');
+  const flapped = p.flapDeg >= FLAP_DOWN_DEG;
+  const stallText = flapped
+    ? `STALL ${stallKtFor(p.sacks)}→${effectiveStallKt(p.sacks, p.flapDeg)} KT · FLAP ${FLAP_DOWN_DEG}°`
+    : `STALL ${stallKtFor(p.sacks)} KT · FLAP UP`;
+  fitWrite(ctx, `${ringText} · SACKS ${p.sacks} · ${stallText} · TEMP ${Math.round(p.engineTemp)}/${HEAT_LIMIT} · FUEL ${Math.round(p.fuelLeft)}/180`, VIEW_W / 2, 450, 36, 1230);
 }
 
 // Top-down drop camera: the next drop zone, the predicted impact
@@ -656,11 +718,19 @@ function drawArrivalHud(ctx, state) {
   const p = state.plane;
   const proj = state.projection ?? { sinkFpm: 0, alignDeg: 0, zoneM: 0 };
   const grade = arrivalGrade(proj.sinkFpm, proj.alignDeg, proj.zoneM);
-  plate(ctx, 14, 12, 470, 252);
+  plate(ctx, 14, 12, 470, 300);
   write(ctx, `GRADE ${grade}`, 30, 86, 76, '#7be382');
   write(ctx, `SINK ${Math.round(proj.sinkFpm)} FPM`, 30, 140, 40);
   write(ctx, `ALIGN ${Math.round(proj.alignDeg)}°`, 30, 192, 40);
   write(ctx, `ZONE ${Math.round(proj.zoneM)} M`, 30, 244, 40);
+  // The approach is flown flapped: the lever position and the
+  // effective stall it buys at the current load, stated with
+  // the grade numbers it helps protect.
+  if (p.flapDeg >= FLAP_DOWN_DEG) {
+    write(ctx, `FLAPS ${FLAP_DOWN_DEG}° · STALL ${effectiveStallKt(p.sacks, p.flapDeg)} KT`, 30, 292, 30, '#57d7ff');
+  } else {
+    write(ctx, `FLAPS UP · STALL ${stallKtFor(p.sacks)} KT`, 30, 292, 30, '#9fd0ff');
+  }
   plate(ctx, 876, 12, 390, 196);
   const whites = papiWhites(state);
   write(ctx, 'PAPI', 892, 48, 28, '#9fd0ff');
@@ -772,28 +842,32 @@ function drawBoardMap(ctx) {
 function drawBoardPanels(ctx) {
   const x = 806;
   const w = 444;
-  plate(ctx, x, 84, w, 122);
-  write(ctx, 'STALL BY SACKS', x + 16, 118, 27, '#9fd0ff');
-  write(ctx, '0 SACKS → 52 KT', x + 16, 150, 27);
-  write(ctx, '1 SACK → 58 KT', x + 16, 178, 27);
-  write(ctx, '2 SACKS → 64 KT', x + 16, 206, 27);
-  plate(ctx, x, 214, w, 110);
-  write(ctx, `WIND FROM ${WIND_FROM_DEG}°`, x + 16, 246, 27, '#9fd0ff');
-  write(ctx, 'SURFACE–500 FT · 8 KT', x + 16, 276, 25);
-  write(ctx, '500–1000 FT · 14 KT · ABOVE · 22 KT', x + 16, 306, 25);
-  plate(ctx, x, 332, w, 140);
-  write(ctx, 'FUEL 180 · MAX SCORE 3450', x + 16, 358, 25, '#9fd0ff');
-  write(ctx, `BURN 0.11+0.28·THR^1.6 · ${burnPerSecond(0.65).toFixed(2)}/S`, x + 16, 382, 21);
+  plate(ctx, x, 84, w, 170);
+  write(ctx, 'STALL BY SACKS', x + 16, 116, 27, '#9fd0ff');
+  write(ctx, '0 SACKS → 52 KT', x + 16, 144, 25);
+  write(ctx, '1 SACK → 58 KT', x + 16, 170, 25);
+  write(ctx, '2 SACKS → 64 KT', x + 16, 196, 25);
+  // The flap trade in the same table: 8 kt of stall relief
+  // bought with 12 kt of drag and a quarter more burn.
+  write(ctx, `FLAPS ${FLAP_DOWN_DEG}° · STALL −${FLAP_STALL_RELIEF_KT} KT`, x + 16, 222, 23, '#57d7ff');
+  write(ctx, `DRAG −${FLAP_DRAG_KT} KT · BURN +25%`, x + 16, 246, 23, '#57d7ff');
+  plate(ctx, x, 262, w, 96);
+  write(ctx, `WIND FROM ${WIND_FROM_DEG}°`, x + 16, 290, 25, '#9fd0ff');
+  write(ctx, 'SURFACE–500 FT · 8 KT', x + 16, 316, 24);
+  write(ctx, '500–1000 FT · 14 KT · ABOVE · 22 KT', x + 16, 340, 24);
+  plate(ctx, x, 366, w, 108);
+  write(ctx, 'FUEL 180 · MAX SCORE 3450', x + 16, 388, 21, '#9fd0ff');
+  write(ctx, `BURN 0.11+0.28·THR^1.6 · ${burnPerSecond(0.65).toFixed(2)}/S`, x + 16, 406, 19);
   // Engine heat, stated as its equilibrium so the tradeoff is
   // arithmetic, not flavour: temperature settles at 30 + 115·THR²,
   // the limiter caps thrust at 55% from 100 until it cools to 80,
   // and 55% thrust sustains 81 kt.
   const heatEq = Math.round(HEAT_RISE / HEAT_COOL);
   const limitedKt = Math.round(sustainKtFor(HEAT_CAP_LEVER));
-  write(ctx, `HEAT ${HEAT_AMBIENT}+${heatEq}·THR^2 · LIMIT ${HEAT_LIMIT}`, x + 16, 404, 21, '#ffb35c');
-  write(ctx, `THR CAP ${Math.round(HEAT_CAP_LEVER * 100)}% → ${limitedKt} KT · COOLS TO ${HEAT_RECOVER}`, x + 16, 426, 21, '#ffb35c');
-  write(ctx, 'RINGS 1800 · DROPS 750 · LAND 500', x + 16, 448, 21);
-  write(ctx, 'FUEL 200 · TIME 200 · SKIP −150', x + 16, 468, 21);
+  write(ctx, `HEAT ${HEAT_AMBIENT}+${heatEq}·THR^2 · LIMIT ${HEAT_LIMIT}`, x + 16, 423, 19, '#ffb35c');
+  write(ctx, `THR CAP ${Math.round(HEAT_CAP_LEVER * 100)}% → ${limitedKt} KT · COOLS TO ${HEAT_RECOVER}`, x + 16, 440, 19, '#ffb35c');
+  write(ctx, 'RINGS 1800 · DROPS 750 · LAND 500', x + 16, 457, 19);
+  write(ctx, 'FUEL 200 · TIME 200 · SKIP −150', x + 16, 472, 19);
 }
 
 export function drawMissionBoard(ctx) {
@@ -804,11 +878,11 @@ export function drawMissionBoard(ctx) {
   drawBoardMap(ctx);
   drawBoardPanels(ctx);
   plate(ctx, 30, 400, 752, 50);
-  write(ctx, 'ENTER FLY · SPACE DROP · X SKIP −150 · LAND AT B TO RELOAD', 406, 434, 24, '#ffffff', 'center');
+  fitWrite(ctx, 'ENTER FLY · F FLAPS · SPACE DROP · X SKIP −150 · LAND AT B TO RELOAD', 406, 434, 24, 720);
 }
 
 // --- Stall check ------------------------------------------------------------------------------
-function drawSidePlane(ctx, cx, cy, scale, noseUpDeg, shaking) {
+function drawSidePlane(ctx, cx, cy, scale, noseUpDeg, shaking, flapped = false) {
   ctx.save();
   ctx.translate(cx, cy);
   ctx.rotate((-noseUpDeg * Math.PI) / 180);
@@ -837,6 +911,22 @@ function drawSidePlane(ctx, cx, cy, scale, noseUpDeg, shaking) {
   ctx.fill();
   ctx.strokeStyle = '#8a6414';
   ctx.stroke();
+  // Deflected flap on the wing trailing edge (the left edge of
+  // the wing in side view): a darker wedge angled down from
+  // the hinge, drawn only for the flapped case.
+  if (flapped) {
+    ctx.fillStyle = '#c78f1f';
+    tracePolygon(ctx, [
+      { x: -6, y: 10 },
+      { x: 10, y: 10 },
+      { x: -2, y: 34 },
+      { x: -18, y: 30 },
+    ]);
+    ctx.fill();
+    ctx.strokeStyle = '#6e4a17';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
   tracePolygon(ctx, [
     { x: -122, y: 2 },
     { x: -104, y: -26 },
@@ -867,23 +957,26 @@ export function drawStallCheck(ctx) {
   ctx.fillRect(0, 0, VIEW_W, VIEW_H);
   write(ctx, 'STALL CHECK — SACKS SET THE STALL', VIEW_W / 2, 54, 40, '#ffd23f', 'center');
   // Left case: empty hold.
-  plate(ctx, 30, 84, 500, 300, 'rgba(10, 42, 24, 0.92)');
-  write(ctx, '0 SACKS · STALL 52 KT · SAFE', 280, 136, 28, '#7be382', 'center');
-  drawSidePlane(ctx, 280, 220, 1.35, 2, false);
-  write(ctx, 'AT 58 KT: +6 KT MARGIN · CLEAN AIR', 280, 316, 26, '#ffffff', 'center');
-  write(ctx, 'NO SHAKE · NO SINK PENALTY', 280, 352, 24, '#9fd0ff', 'center');
+  plate(ctx, 30, 84, 500, 248, 'rgba(10, 42, 24, 0.92)');
+  write(ctx, '0 SACKS · STALL 52 KT · SAFE', 280, 126, 28, '#7be382', 'center');
+  drawSidePlane(ctx, 280, 200, 1.35, 2, false);
+  write(ctx, 'AT 58 KT: +6 KT MARGIN · CLEAN AIR', 280, 288, 26, '#ffffff', 'center');
+  write(ctx, 'NO SHAKE · NO SINK PENALTY', 280, 318, 24, '#9fd0ff', 'center');
   // Right case: full hold.
-  plate(ctx, 750, 84, 500, 300, 'rgba(52, 14, 14, 0.92)');
-  write(ctx, '2 SACKS · STALL 64 KT · BUFFET', 1000, 136, 28, '#ff8a80', 'center');
-  drawSidePlane(ctx, 1000, 220, 1.35, 12, true);
-  write(ctx, 'AT 58 KT: −6 KT · STALLED', 1000, 316, 26, '#ffffff', 'center');
-  write(ctx, 'SHAKE + SINK · −2 PTS PER SECOND', 1000, 352, 24, '#ffb3ab', 'center');
-  // Centre speed tape with the 58 kt needle between the two stalls.
-  plate(ctx, 548, 84, 184, 300);
-  write(ctx, 'SPEED', 640, 118, 24, '#9fd0ff', 'center');
-  const tapeTop = 140;
-  const tapeBottom = 356;
-  const ktToY = (kt) => tapeBottom - ((kt - 40) / 44) * (tapeBottom - tapeTop);
+  plate(ctx, 750, 84, 500, 248, 'rgba(52, 14, 14, 0.92)');
+  write(ctx, '2 SACKS · STALL 64 KT · BUFFET', 1000, 126, 28, '#ff8a80', 'center');
+  drawSidePlane(ctx, 1000, 200, 1.35, 12, true);
+  write(ctx, 'AT 58 KT: −6 KT · STALLED', 1000, 288, 26, '#ffffff', 'center');
+  write(ctx, 'SHAKE + SINK · −2 PTS PER SECOND', 1000, 318, 24, '#ffb3ab', 'center');
+  // Centre speed tape with the 58 kt needle between the two
+  // clean stalls, plus the cyan 56 kt tick the flap lever buys
+  // at full load — the same 58 kt that stalls clean is safe
+  // flapped, by 2 kt.
+  plate(ctx, 548, 84, 184, 248);
+  write(ctx, 'SPEED', 640, 112, 24, '#9fd0ff', 'center');
+  const tapeTop = 128;
+  const tapeBottom = 316;
+  const ktToY = (kt) => tapeBottom - ((kt - 44) / 32) * (tapeBottom - tapeTop);
   ctx.strokeStyle = '#8fc0ee';
   ctx.lineWidth = 3;
   ctx.beginPath();
@@ -900,7 +993,21 @@ export function drawStallCheck(ctx) {
     ctx.stroke();
     write(ctx, `${mark}`, 610, y + 8, 24, mark === 58 ? '#ffd23f' : '#ffffff', 'right');
   }
-  write(ctx, 'YOU 58', 670, ktToY(58) + 8, 21, '#ffd23f');
+  const flapY = ktToY(effectiveStallKt(2, FLAP_DOWN_DEG));
+  ctx.strokeStyle = '#57d7ff';
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.moveTo(618, flapY);
+  ctx.lineTo(662, flapY);
+  ctx.stroke();
+  write(ctx, 'YOU 58', 670, ktToY(58) - 14, 21, '#ffd23f');
+  write(ctx, '56 FLAP', 670, flapY + 24, 20, '#57d7ff');
+  // Third case: the same full hold with flap down. The speed
+  // that stalled clean now flies, and the price is stated
+  // beside the relief so the trade reads whole.
+  plate(ctx, 30, 340, 1220, 52, 'rgba(8, 38, 52, 0.94)');
+  drawSidePlane(ctx, 120, 366, 0.55, 4, false, true);
+  fitWrite(ctx, `2 SACKS + FLAP ${FLAP_DOWN_DEG}° → STALL ${effectiveStallKt(2, FLAP_DOWN_DEG)} KT · AT 58 KT SAFE (+2) · DRAG −${FLAP_DRAG_KT} · BURN +25%`, 700, 376, 26, 1020, '#57d7ff');
   plate(ctx, 30, 400, 1220, 52);
   write(ctx, 'DROP A SACK → STALL FALLS 6 KT AT ONCE · BUFFET BAND = STALL + 8 KT · 1 SACK = 58 KT', VIEW_W / 2, 434, 26, '#ffffff', 'center');
 }
